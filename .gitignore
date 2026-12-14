@@ -1,0 +1,45 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Electron / Widevine worker dependencies & builds
+shell/node_modules/
+shell/dist/
+node_modules/
+npm-debug.log*
+
+# Databases, logs & environment files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+
+# Saved Apple Music tokens, cookies, sessions & Electron/Widevine caches
+auth.json
+dev-token.json
+*token*.json
+*cookie*
+*session*
+Cookies
+Cookies-journal
+Local Storage/
+Session Storage/
+IndexedDB/
+GPUCache/
+Code Cache/
+Cache/
+WidevineCdm/
+Partitions/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

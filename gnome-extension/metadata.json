@@ -1,0 +1,7 @@
+{
+  "uuid": "apple-music-topbar@apple-music-for-linux.local",
+  "name": "Apple Music for Linux — Expressive Top Bar",
+  "description": "Expressive GNOME top-bar pill with mini album-art thumbnail, animated equalizer bars, scrolling track marquee, and a native iOS-style Now Playing popover over D-Bus.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "version": 3
+}

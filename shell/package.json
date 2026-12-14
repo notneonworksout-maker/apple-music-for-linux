@@ -1,0 +1,13 @@
+{
+  "name": "apple-music-for-linux-worker",
+  "version": "0.4.0",
+  "description": "Headless CastLabs Electron Widevine audio worker for Apple Music for Linux",
+  "main": "worker.js",
+  "private": true,
+  "scripts": {
+    "start": "electron worker.js"
+  },
+  "dependencies": {
+    "electron": "git+https://github.com/castlabs/electron-releases.git#v45.5.0+wvcus"
+  }
+}

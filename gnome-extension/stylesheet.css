@@ -1,0 +1,86 @@
+.amfl-pill-box {
+    spacing: 7px;
+    padding: 0 4px;
+}
+
+.amfl-mini-art {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background-color: #fa233b;
+    background-size: cover;
+    background-position: center;
+}
+
+.amfl-eq-box {
+    spacing: 2px;
+    height: 14px;
+    padding: 0 2px;
+}
+
+.amfl-eq-bar {
+    width: 2px;
+    border-radius: 2px;
+    background-color: #fa233b;
+}
+
+.amfl-popover-card {
+    spacing: 10px;
+    padding: 12px 14px;
+    min-width: 276px;
+    border-radius: 18px;
+}
+
+.amfl-big-art {
+    width: 196px;
+    height: 196px;
+    border-radius: 14px;
+    background-color: #fa233b;
+    background-size: cover;
+    background-position: center;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+}
+
+.amfl-title {
+    font-weight: bold;
+    font-size: 14px;
+}
+
+.amfl-artist {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.amfl-time-label {
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.62);
+}
+
+.amfl-ctrl-btn {
+    padding: 7px 12px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.1);
+}
+
+.amfl-ctrl-btn:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+
+.amfl-ctrl-primary {
+    padding: 9px 18px;
+    border-radius: 999px;
+    background-color: #fa233b;
+    color: #ffffff;
+}
+
+.amfl-action-pill {
+    padding: 5px 10px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: bold;
+    background-color: rgba(255, 255, 255, 0.1);
+}
+
+.amfl-action-pill:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+}

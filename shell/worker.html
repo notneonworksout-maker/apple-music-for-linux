@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Apple Music Headless Widevine Worker + Studio DSP</title>
+</head>
+<body>
+<script src="https://js-cdn.music.apple.com/musickit/v3/musickit.js"></script>
+<script>
+(function () {
+  const bridge = window.amflWorkerBridge;
+  const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+  let music = null;
+  let stateTimer = null;
+  let fftTimer = null;
+  let crossfadeActive = false;
+
+  // --- Phase 2: Studio Web Audio API DSP Graph ---
+  const dspState = {
+    enabled: true,
+    active_preset: 'Flat',
+    preamp_db: 0,
+    bands_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    soundcheck: false,
+    spatializer: false,
+    spatializer_mix: 0.35,
+    crossfade_secs: 0,
+    fft_enabled: true,
+  };
+
+  let audioCtx = null;
+  let attachedAudioEl = null;
+  let mediaSource = null;
+  let preampGain = null;
+  let eqFilters = [];
+  let compDryGain = null;
+  let compWetGain = null;
+  let compressor = null;
+  let spatialDryGain = null;
+  let spatialWetGain = null;
+  let convolver = null;
+  let crossfadeGain = null;
+  let analyser = null;
+  let fftBins = null;
+
+  function dbToLinear(db) {
+    return Math.pow(10, db / 20);
+  }
+
+  /**
+   * Generates a subtle studio HRTF binaural room + BS2B head-shadow stereo impulse response
+   * for natural headphone soundstage without metallic reverb artifacts.
+   */
+  function buildBinauralImpulse(ctx) {
+    const rate = ctx.sampleRate;
+    const len = Math.floor(rate * 0.045); // 45 ms crisp early-reflection HRTF window
+    const buf = ctx.createBuffer(2, len, rate);
+    const L = buf.getChannelData(0);
+    const R = buf.getChannelData(1);
+
+    // Direct signal impulse at t=0
+    L[0] = 0.92;
+    R[0] = 0.92;
+
+    // Interaural time delay (~0.65 ms crossfeed) + subtle studio room early reflections
+    const itd = Math.floor(rate * 0.00065);
+    if (itd < len) {
+      L[itd] += 0.22;
+      R[itd] += 0.22;
+    }
+    const taps = [
+      [0.0042, 0.14, 0.09],
+      [0.0088, 0.08, 0.12],
+      [0.0155, 0.07, 0.06],
+      [0.0240, 0.045, 0.05],
+      [0.0340, 0.025, 0.025],
+    ];
+    for (const [sec, gL, gR] of taps) {
+      const idx = Math.floor(rate * sec);
+      if (idx < len) {
+        L[idx] += gL;
+        R[idx] += gR;
+      }
+    }
+    return buf;
+  }
+
+  function ensureAudioGraph() {
+    if (audioCtx) return audioCtx;
+    const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextCtor) return null;
+
+    audioCtx = new AudioContextCtor({ latencyHint: 'playback' });
+
+    preampGain = audioCtx.createGain();
+
+    // 10-band parametric BiquadFilterNode EQ
+    eqFilters = EQ_FREQS.map((freq) => {
+      const f = audioCtx.createBiquadFilter();
+      f.type = 'peaking';
+      f.frequency.value = freq;
+      f.Q.value = 1.41;
+      f.gain.value = 0;
+      return f;
+    });
+
+    // Click-free parallel Sound Check (DynamicsCompressorNode)
+    const compSum = audioCtx.createGain();
+    compDryGain = audioCtx.createGain();
+    compWetGain = audioCtx.createGain();
+    compressor = audioCtx.createDynamicsCompressor();
+    compressor.threshold.value = -18;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 4;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.15;
+
+    // Click-free parallel HRTF Binaural Spatializer (ConvolverNode)
+    const spatialSum = audioCtx.createGain();
+    spatialDryGain = audioCtx.createGain();
+    spatialWetGain = audioCtx.createGain();
+    convolver = audioCtx.createConvolver();
+    convolver.normalize = true;
+    convolver.buffer = buildBinauralImpulse(audioCtx);
+
+    // Smart Crossfade output gain + AnalyserNode for FFT visualizer
+    crossfadeGain = audioCtx.createGain();
+    crossfadeGain.gain.value = 1.0;
+
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 128;
+    analyser.smoothingTimeConstant = 0.78;
+    fftBins = new Uint8Array(analyser.frequencyBinCount);
+
+    // Connect chain: Preamp -> 10 EQ bands -> Sound Check -> Spatializer -> Crossfade -> Analyser -> Destination
+    let node = preampGain;
+    for (const f of eqFilters) {
+      node.connect(f);
+      node = f;
+    }
+
+    node.connect(compDryGain);
+    compDryGain.connect(compSum);
+    node.connect(compressor);
+    compressor.connect(compWetGain);
+    compWetGain.connect(compSum);
+
+    compSum.connect(spatialDryGain);
+    spatialDryGain.connect(spatialSum);
+    compSum.connect(convolver);
+    convolver.connect(spatialWetGain);
+    spatialWetGain.connect(spatialSum);
+
+    spatialSum.connect(crossfadeGain);
+    crossfadeGain.connect(analyser);
+    analyser.connect(audioCtx.destination);
+
+    applyDspParams(dspState);
+    return audioCtx;
+  }
+
+  function attachAudioElement(el) {
+    if (!el || el === attachedAudioEl) return;
+    try {
+      const ctx = ensureAudioGraph();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      el.crossOrigin = 'anonymous';
+      mediaSource = ctx.createMediaElementSource(el);
+      mediaSource.connect(preampGain);
+      attachedAudioEl = el;
+    } catch (err) {
+      emit('event.error', { message: `DSP attach warning: ${err.message || err}` });
+    }
+  }
+
+  function applyDspParams(cfg) {
+    if (!cfg) return;
+    Object.assign(dspState, cfg);
+    if (!audioCtx || !preampGain) return;
+
+    const now = audioCtx.currentTime;
+    const tau = 0.02; // 20ms exponential ramp -> zero audio clicks or pops
+
+    const active = Boolean(dspState.enabled);
+    const preampLinear = active ? dbToLinear(Number(dspState.preamp_db || 0)) : 1.0;
+    preampGain.gain.setTargetAtTime(preampLinear, now, tau);
+
+    const bands = Array.isArray(dspState.bands_db) ? dspState.bands_db : [];
+    for (let i = 0; i < eqFilters.length; i++) {
+      const g = active ? Math.max(-12, Math.min(12, Number(bands[i] || 0))) : 0;
+      eqFilters[i].gain.setTargetAtTime(g, now, tau);
+    }
+
+    const scOn = active && Boolean(dspState.soundcheck);
+    compDryGain.gain.setTargetAtTime(scOn ? 0.0 : 1.0, now, tau);
+    compWetGain.gain.setTargetAtTime(scOn ? 1.0 : 0.0, now, tau);
+
+    const spOn = active && Boolean(dspState.spatializer);
+    const mix = Math.max(0, Math.min(1, Number(dspState.spatializer_mix ?? 0.35)));
+    spatialDryGain.gain.setTargetAtTime(spOn ? 1.0 - mix * 0.4 : 1.0, now, tau);
+    spatialWetGain.gain.setTargetAtTime(spOn ? mix : 0.0, now, tau);
+  }
+
+  function sampleFftBars(barCount = 24) {
+    if (!analyser || !fftBins) {
+      return new Array(barCount).fill(0);
+    }
+    analyser.getByteFrequencyData(fftBins);
+    const bars = [];
+    const usable = Math.min(fftBins.length, 48);
+    for (let i = 0; i < barCount; i++) {
+      const start = Math.floor((i * usable) / barCount);
+      const end = Math.max(start + 1, Math.floor(((i + 1) * usable) / barCount));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += fftBins[j];
+      const avg = sum / ((end - start) * 255);
+      bars.push(Math.round(avg * 1000) / 1000);
+    }
+    return bars;
+  }
+
+  function startFftLoop() {
+    if (fftTimer) return;
+    fftTimer = setInterval(() => {
+      if (!dspState.fft_enabled || !music || !music.isPlaying || !analyser) return;
+      emit('event.fft', { bars: sampleFftBars(24) });
+    }, 50); // 20 Hz smooth visualizer stream
+  }
+
+  // Automatically intercept MusicKit's dynamically created <audio> element
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    if (this.tagName === 'AUDIO') {
+      attachAudioElement(this);
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+    }
+    return origPlay.apply(this, arguments);
+  };
+
+  const domObserver = new MutationObserver(() => {
+    const el = document.querySelector('audio');
+    if (el && el !== attachedAudioEl) attachAudioElement(el);
+  });
+  domObserver.observe(document.documentElement, { childList: true, subtree: true });
+
+  // Smart crossfade controller
+  function tickSmartCrossfade() {
+    if (!music || !music.isPlaying || !crossfadeGain || !audioCtx) return;
+    const cf = Number(dspState.crossfade_secs || 0);
+    if (cf <= 0.1) return;
+
+    const dur = Number(music.currentPlaybackDuration || 0);
+    const pos = Number(music.currentPlaybackTime || 0);
+    const remaining = dur - pos;
+
+    if (dur > cf + 5 && remaining <= cf && remaining > 0.2 && !crossfadeActive) {
+      crossfadeActive = true;
+      const now = audioCtx.currentTime;
+      crossfadeGain.gain.cancelScheduledValues(now);
+      crossfadeGain.gain.setValueAtTime(crossfadeGain.gain.value, now);
+      crossfadeGain.gain.linearRampToValueAtTime(0.05, now + Math.max(0.25, remaining - 0.15));
+      setTimeout(async () => {
+        try {
+          await music.skipToNextItem();
+          const t = audioCtx.currentTime;
+          crossfadeGain.gain.cancelScheduledValues(t);
+          crossfadeGain.gain.setValueAtTime(0.05, t);
+          crossfadeGain.gain.linearRampToValueAtTime(1.0, t + Math.min(2.0, cf * 0.6));
+        } catch (_) {}
+        crossfadeActive = false;
+      }, Math.max(150, (remaining - 0.25) * 1000));
+    }
+  }
+
+  function emit(method, params) {
+    bridge.sendNotification(method, params || {});
+  }
+
+  function mapPlaybackState(mk) {
+    const item = mk.nowPlayingItem;
+    const attrs = (item && item.attributes) || {};
+    let artworkUrl = '';
+    if (attrs.artwork && attrs.artwork.url) {
+      artworkUrl = attrs.artwork.url.replace('{w}', '600').replace('{h}', '600');
+    }
+
+    const PlaybackStates = window.MusicKit ? window.MusicKit.PlaybackStates : {};
+    let status = 'Stopped';
+    if (mk.isPlaying || mk.playbackState === PlaybackStates.playing) {
+      status = 'Playing';
+    } else if (item && (mk.playbackState === PlaybackStates.paused || mk.playbackState === PlaybackStates.loading || mk.playbackState === PlaybackStates.stalled)) {
+      status = 'Paused';
+    }
+
+    const repeatMap = { 0: 'none', 1: 'one', 2: 'all' };
+    return {
+      id: (item && item.id) || '',
+      title: attrs.name || '',
+      artist: attrs.artistName || '',
+      album: attrs.albumName || '',
+      artwork_url: artworkUrl,
+      duration_secs: Number(mk.currentPlaybackDuration || (attrs.durationInMillis ? attrs.durationInMillis / 1000 : 0)),
+      position_secs: Number(mk.currentPlaybackTime || 0),
+      status,
+      volume: Number(typeof mk.volume === 'number' ? mk.volume : 1.0),
+      shuffle: Boolean(mk.shuffleMode === 1),
+      repeat: repeatMap[mk.repeatMode] || 'none',
+      bitrate: 256,
+    };
+  }
+
+  function emitTrackState() {
+    if (!music) return;
+    emit('event.track_state', mapPlaybackState(music));
+  }
+
+  async function initMusicKit() {
+    ensureAudioGraph();
+    startFftLoop();
+
+    const boot = await bridge.getBootstrapConfig();
+    if (!window.MusicKit) {
+      throw new Error('MusicKit JS v3 failed to load');
+    }
+    if (!boot.developerToken) {
+      throw new Error('Missing Apple Music developer token');
+    }
+
+    const cfg = {
+      developerToken: boot.developerToken,
+      app: { name: 'Apple Music for Linux', build: '0.4.0' },
+      bitrate: window.MusicKit.PlaybackBitrate.HIGH,
+      suppressErrorDialog: true,
+    };
+    if (boot.musicUserToken) {
+      cfg.musicUserToken = boot.musicUserToken;
+    }
+
+    music = await window.MusicKit.configure(cfg);
+    music.bitrate = window.MusicKit.PlaybackBitrate.HIGH;
+
+    const events = window.MusicKit.Events || {};
+    const syncEvents = [
+      events.playbackStateDidChange || 'playbackStateDidChange',
+      events.nowPlayingItemDidChange || 'nowPlayingItemDidChange',
+      events.mediaItemStateDidChange || 'mediaItemStateDidChange',
+      events.queueItemsDidChange || 'queueItemsDidChange',
+      events.playbackVolumeDidChange || 'playbackVolumeDidChange',
+    ];
+    for (const ev of syncEvents) {
+      music.addEventListener(ev, () => {
+        const el = document.querySelector('audio');
+        if (el) attachAudioElement(el);
+        emitTrackState();
+      });
+    }
+
+    music.addEventListener(events.authorizationStatusDidChange || 'authorizationStatusDidChange', () => {
+      const authorized = Boolean(music.isAuthorized);
+      if (authorized && music.musicUserToken) {
+        bridge.saveAuthToken(music.musicUserToken, music.storefrontId || 'us');
+      }
+      emit('event.auth_changed', { authorized, storefront: music.storefrontId || 'us' });
+    });
+
+    if (stateTimer) clearInterval(stateTimer);
+    stateTimer = setInterval(() => {
+      if (music && music.isPlaying) {
+        emitTrackState();
+        tickSmartCrossfade();
+      }
+    }, 500);
+
+    emit('event.ready', {
+      widevine_version: boot.widevineVersion || 'castlabs-ecs',
+      bitrate: 256,
+      authorized: Boolean(music.isAuthorized),
+      storefront: music.storefrontId || 'us',
+      dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
+    });
+    emitTrackState();
+  }
+
+  async function handleRpc(method, params) {
+    if (method === 'worker.ping') {
+      return {
+        ok: true,
+        bitrate: 256,
+        authorized: Boolean(music && music.isAuthorized),
+        dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
+        audio_attached: Boolean(attachedAudioEl),
+      };
+    }
+
+    if (method === 'dsp.apply_config') {
+      ensureAudioGraph();
+      applyDspParams(params);
+      return {
+        applied: true,
+        dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
+        sample_rate: audioCtx ? audioCtx.sampleRate : 0,
+        active_preset: dspState.active_preset,
+        bands_db: dspState.bands_db,
+        soundcheck: dspState.soundcheck,
+        spatializer: dspState.spatializer,
+      };
+    }
+
+    if (method === 'dsp.get_fft_snapshot') {
+      ensureAudioGraph();
+      const bars = sampleFftBars(Number((params && params.bars) || 24));
+      emit('event.fft', { bars });
+      return {
+        fft_size: analyser ? analyser.fftSize : 0,
+        sample_rate: audioCtx ? audioCtx.sampleRate : 0,
+        bars,
+      };
+    }
+
+    if (!music) {
+      throw new Error('MusicKit is still initializing');
+    }
+
+    switch (method) {
+      case 'auth.apply_token': {
+        const token = params && params.token;
+        if (token) {
+          const boot = await bridge.getBootstrapConfig();
+          music = await window.MusicKit.configure({
+            developerToken: boot.developerToken,
+            musicUserToken: token,
+            app: { name: 'Apple Music for Linux', build: '0.4.0' },
+            bitrate: window.MusicKit.PlaybackBitrate.HIGH,
+            suppressErrorDialog: true,
+          });
+          music.bitrate = window.MusicKit.PlaybackBitrate.HIGH;
+          emit('event.auth_changed', {
+            authorized: Boolean(music.isAuthorized),
+            storefront: music.storefrontId || 'us',
+          });
+          emitTrackState();
+        }
+        return { authorized: Boolean(music && music.isAuthorized) };
+      }
+      case 'auth.status':
+        return { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' };
+      case 'auth.login': {
+        const token = await music.authorize();
+        if (token) bridge.saveAuthToken(token, music.storefrontId || 'us');
+        emit('event.auth_changed', { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' });
+        return { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' };
+      }
+      case 'auth.logout': {
+        await music.unauthorize();
+        bridge.clearAuthToken();
+        emit('event.auth_changed', { authorized: false, storefront: music.storefrontId || 'us' });
+        return { authorized: false };
+      }
+      case 'playback.play':
+        await music.play();
+        emitTrackState();
+        return { status: 'Playing' };
+      case 'playback.pause':
+        await music.pause();
+        emitTrackState();
+        return { status: 'Paused' };
+      case 'playback.toggle':
+        if (music.isPlaying) await music.pause();
+        else await music.play();
+        emitTrackState();
+        return { status: music.isPlaying ? 'Playing' : 'Paused' };
+      case 'playback.stop':
+        await music.stop();
+        emitTrackState();
+        return { status: 'Stopped' };
+      case 'playback.next':
+        await music.skipToNextItem();
+        emitTrackState();
+        return { ok: true };
+      case 'playback.previous':
+        await music.skipToPreviousItem();
+        emitTrackState();
+        return { ok: true };
+      case 'playback.seek': {
+        const secs = Number((params && params.position_secs) || 0);
+        await music.seekToTime(secs);
+        emitTrackState();
+        return { position_secs: secs };
+      }
+      case 'playback.set_volume': {
+        const vol = Math.max(0, Math.min(1, Number((params && params.volume) ?? 1)));
+        music.volume = vol;
+        emitTrackState();
+        return { volume: vol };
+      }
+      case 'playback.play_id': {
+        const kind = (params && params.kind) || 'song';
+        const id = params && params.id;
+        if (!id) throw new Error('Missing track/album/playlist id');
+        await music.setQueue({ [kind]: id, startPlaying: true });
+        emitTrackState();
+        return { ok: true, id };
+      }
+      case 'playback.play_queue': {
+        const songs = (params && params.songs) || [];
+        const startWith = Number((params && params.start_with) || 0);
+        await music.setQueue({ songs, startWith, startPlaying: true });
+        emitTrackState();
+        return { ok: true, count: songs.length };
+      }
+      case 'api.search': {
+        const term = (params && params.query) || '';
+        const types = (params && params.types) || ['songs', 'albums', 'playlists', 'artists'];
+        const limit = Number((params && params.limit) || 15);
+        const sf = music.storefrontId || 'us';
+        const resp = await music.api.music(`/v1/catalog/${sf}/search`, { term, types: types.join(','), limit });
+        return resp.data;
+      }
+      case 'api.library': {
+        const kind = (params && params.kind) || 'songs';
+        const limit = Number((params && params.limit) || 50);
+        const offset = Number((params && params.offset) || 0);
+        const pathMap = {
+          songs: '/v1/me/library/songs',
+          albums: '/v1/me/library/albums',
+          playlists: '/v1/me/library/playlists',
+          artists: '/v1/me/library/artists',
+          recently_added: '/v1/me/library/recently-added',
+        };
+        const resp = await music.api.music(pathMap[kind] || '/v1/me/library/songs', { limit, offset });
+        return resp.data;
+      }
+      case 'api.playlist': {
+        const id = params && params.id;
+        const isLib = Boolean(params && params.library);
+        const sf = music.storefrontId || 'us';
+        const endpoint = isLib
+          ? `/v1/me/library/playlists/${encodeURIComponent(id)}/tracks`
+          : `/v1/catalog/${sf}/playlists/${encodeURIComponent(id)}`;
+        const resp = await music.api.music(endpoint);
+        return resp.data;
+      }
+      case 'api.album': {
+        const id = params && params.id;
+        const isLib = Boolean(params && params.library);
+        const sf = music.storefrontId || 'us';
+        const endpoint = isLib
+          ? `/v1/me/library/albums/${encodeURIComponent(id)}/tracks`
+          : `/v1/catalog/${sf}/albums/${encodeURIComponent(id)}`;
+        const resp = await music.api.music(endpoint);
+        return resp.data;
+      }
+      case 'api.lyrics': {
+        const id = params && params.id;
+        const sf = music.storefrontId || 'us';
+        const resp = await music.api.music(`/v1/catalog/${sf}/songs/${encodeURIComponent(id)}/syllable-lyrics`);
+        return resp.data;
+      }
+      case 'api.queue': {
+        const items = (music.queue && music.queue.items) || [];
+        return {
+          position: music.queue ? music.queue.position : 0,
+          items: items.map((it) => ({
+            id: it.id,
+            title: (it.attributes && it.attributes.name) || '',
+            artist: (it.attributes && it.attributes.artistName) || '',
+            album: (it.attributes && it.attributes.albumName) || '',
+            duration_secs: it.attributes && it.attributes.durationInMillis
+              ? it.attributes.durationInMillis / 1000
+              : 0,
+          })),
+        };
+      }
+      default:
+        throw new Error(`Unsupported worker RPC method: ${method}`);
+    }
+  }
+
+  bridge.onRpcRequest(async (req) => {
+    const id = req.id;
+    try {
+      const result = await handleRpc(req.method, req.params);
+      if (id !== undefined && id !== null) {
+        bridge.sendRpcResponse({ jsonrpc: '2.0', id, result });
+      }
+    } catch (err) {
+      if (id !== undefined && id !== null) {
+        bridge.sendRpcResponse({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32000, message: err && err.message ? err.message : String(err) },
+        });
+      }
+    }
+  });
+
+  window.addEventListener('DOMContentLoaded', () => {
+    initMusicKit().catch((err) => {
+      emit('event.error', { message: `MusicKit init failed: ${err.message || err}` });
+    });
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+[package]
+name = "amctl"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "amctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+am-core = { path = "../core" }

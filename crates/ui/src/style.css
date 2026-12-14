@@ -1,0 +1,298 @@
+/* Apple Music for Linux — Native GTK4 UI Polish Stylesheet */
+
+window, .amfl-window {
+    transition: background-color 350ms ease, color 250ms ease;
+}
+
+headerbar {
+    min-height: 46px;
+    padding: 0 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* --- Left Sidebar (220px fixed) --- */
+.amfl-sidebar {
+    min-width: 220px;
+    padding: 14px 10px 12px 10px;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.amfl-sidebar-heading {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    opacity: 0.55;
+    padding: 10px 10px 4px 10px;
+}
+
+.amfl-nav-btn {
+    border-radius: 8px;
+    padding: 7px 12px;
+    margin: 1px 0;
+    font-size: 13.5px;
+    font-weight: 500;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+.amfl-nav-btn:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.amfl-nav-btn.amfl-nav-active {
+    background-color: alpha(@accent_bg_color, 0.20);
+    color: @accent_color;
+    font-weight: 700;
+}
+
+.amfl-sidebar-playlist-btn {
+    border-radius: 8px;
+    padding: 5px 10px;
+    margin: 1px 0;
+    font-size: 12.5px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    transition: background-color 140ms ease;
+}
+
+.amfl-sidebar-playlist-btn:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+}
+
+.amfl-mini-thumb {
+    border-radius: 4px;
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.amfl-status-pill {
+    padding: 8px 10px;
+    margin-top: 8px;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.04);
+    font-size: 11.5px;
+}
+
+.amfl-status-dot-ok {
+    color: #30d158;
+    font-size: 11px;
+}
+
+.amfl-status-dot-warn {
+    color: #ff9f0a;
+    font-size: 11px;
+}
+
+/* --- Page Typography & Spacing --- */
+.amfl-page {
+    padding: 20px 24px;
+}
+
+.amfl-section-title {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin-bottom: 4px;
+}
+
+.amfl-subtitle {
+    font-size: 13px;
+    opacity: 0.65;
+}
+
+/* --- Artwork Card Grids (Playlists / Albums / Recently Added) --- */
+.amfl-art-card {
+    background-color: rgba(255, 255, 255, 0.03);
+    border-radius: 12px;
+    padding: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.amfl-art-card:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: alpha(@accent_bg_color, 0.35);
+}
+
+.amfl-card-cover-frame {
+    border-radius: 10px;
+    background-color: rgba(255, 255, 255, 0.07);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.amfl-card-play {
+    min-width: 38px;
+    min-height: 38px;
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+    color: #ffffff;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+    opacity: 0.0;
+    transition: opacity 160ms ease, background-color 140ms ease;
+}
+
+.amfl-art-card:hover .amfl-card-play {
+    opacity: 1.0;
+}
+
+.amfl-card-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    margin-top: 8px;
+}
+
+.amfl-card-sub {
+    font-size: 12px;
+    opacity: 0.65;
+    margin-top: 2px;
+}
+
+/* --- Compact Song Table Rows (40x40 thumbnails) --- */
+.amfl-song-row {
+    border-radius: 8px;
+    padding: 6px 10px;
+    margin: 1px 0;
+    transition: background-color 140ms ease;
+}
+
+.amfl-song-row:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+}
+
+.amfl-row-thumb {
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.amfl-row-title {
+    font-size: 13.5px;
+    font-weight: 600;
+}
+
+.amfl-row-sub {
+    font-size: 12px;
+    opacity: 0.62;
+}
+
+.amfl-row-dur {
+    font-size: 12px;
+    opacity: 0.55;
+    font-variant-numeric: tabular-nums;
+}
+
+/* --- Bottom Player Bar (STRICT 84px Height, Glass Surface) --- */
+.amfl-player-bar {
+    min-height: 84px;
+    max-height: 84px;
+    padding: 8px 18px;
+    background-color: rgba(24, 24, 28, 0.85);
+    background-image: linear-gradient(90deg, alpha(@accent_bg_color, 0.10) 0%, transparent 45%, alpha(@accent_bg_color, 0.06) 100%);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    transition: background-image 420ms ease;
+}
+
+.amfl-bar-art-frame {
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.08);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.40);
+}
+
+.amfl-bar-title {
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.amfl-bar-sub {
+    font-size: 12px;
+    opacity: 0.65;
+}
+
+.amfl-play-btn {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+    color: #ffffff;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
+    transition: background-color 150ms ease;
+}
+
+.amfl-skip-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.amfl-skip-btn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.amfl-scrub-time {
+    font-size: 11px;
+    opacity: 0.62;
+    font-variant-numeric: tabular-nums;
+}
+
+scale.amfl-scrub trough {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+scale.amfl-scrub highlight {
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+}
+
+scale.amfl-scrub slider {
+    min-width: 12px;
+    min-height: 12px;
+    margin: -4px;
+    border-radius: 999px;
+    background-color: #ffffff;
+}
+
+scale.amfl-vol trough {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+scale.amfl-vol highlight {
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.85);
+}
+
+scale.amfl-vol slider {
+    min-width: 10px;
+    min-height: 10px;
+    margin: -3px;
+    border-radius: 999px;
+}
+
+.amfl-seg-btn {
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    transition: background-color 150ms ease;
+}
+
+.amfl-seg-btn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.amfl-seg-btn.amfl-seg-active {
+    background-color: @accent_bg_color;
+    color: #ffffff;
+    border-color: transparent;
+}
