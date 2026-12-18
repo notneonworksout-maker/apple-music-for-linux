@@ -313,8 +313,8 @@ fn main() {
     let opts = CliOpts::parse();
 
     let resolved_app_id = opts.app_id.clone().unwrap_or_else(|| match opts.mode.as_str() {
-        "mini" => "apple-music-mini".into(),
-        "island" => "apple-music-island".into(),
+        "mini" => "com.applemusic.Linux.Mini".into(),
+        "island" => "com.applemusic.Linux.Island".into(),
         _ => "com.applemusic.Linux".into(),
     });
 

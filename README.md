@@ -15,7 +15,7 @@ A lightweight, native **Rust + GTK4 / libadwaita** Apple Music desktop client an
 
 ### 1. System Dependencies (Fedora)
 ```bash
-sudo dnf install -y gtk4-devel libadwaita-devel gtk4-layer-shell-devel
+sudo dnf install -y python3 gtk4-devel libadwaita-devel gtk4-layer-shell-devel
 ```
 
 ### 2. Build Rust Workspace & Headless Widevine Worker

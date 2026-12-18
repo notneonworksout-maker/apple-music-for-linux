@@ -13,8 +13,8 @@ Actions=MiniPlayer;Island;
 
 [Desktop Action MiniPlayer]
 Name=Open Mini-Player
-Exec=apple-music-ui --mode=mini
+Exec=apple-music-linux --mode=mini
 
 [Desktop Action Island]
 Name=Open Dynamic Island
-Exec=apple-music-ui --mode=island
+Exec=apple-music-linux --mode=island
