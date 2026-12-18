@@ -11,7 +11,6 @@ app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-gpu');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('disable-software-rasterizer');
-app.commandLine.appendSwitch('renderer-process-limit', '1');
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=96');
 app.commandLine.appendSwitch('disk-cache-size', '1');
 app.commandLine.appendSwitch(
@@ -20,7 +19,6 @@ app.commandLine.appendSwitch(
 );
 app.commandLine.appendSwitch('no-zygote');
 app.commandLine.appendSwitch('in-process-gpu');
-app.commandLine.appendSwitch('disable-site-isolation-trials');
 app.commandLine.appendSwitch('disable-extensions');
 app.commandLine.appendSwitch('disable-breakpad');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -41,6 +39,7 @@ let authPopupWindow = null;
 let localServer = null;
 let socket = null;
 let reconnectTimer = null;
+let rendererReady = false;
 let widevineVersion = 'unknown';
 
 function ensureConfigDir() {
@@ -177,6 +176,7 @@ function sendSocketJson(obj) {
 }
 
 function connectToDaemon() {
+  if (!rendererReady) return;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -205,27 +205,6 @@ function connectToDaemon() {
       return;
     }
 
-    // Native Apple ID login flow on real https://music.apple.com origin:
-    // captures `media-user-token` cookie -> saves (0600) -> immediately destroys temporary window!
-    if (msg.method === 'auth.login') {
-      openTemporaryAppleLoginWindow()
-        .then((res) => {
-          if (msg.id !== undefined && msg.id !== null) {
-            sendSocketJson({ jsonrpc: '2.0', id: msg.id, result: res });
-          }
-        })
-        .catch((err) => {
-          if (msg.id !== undefined && msg.id !== null) {
-            sendSocketJson({
-              jsonrpc: '2.0',
-              id: msg.id,
-              error: { code: -32000, message: err.message || String(err) },
-            });
-          }
-        });
-      return;
-    }
-
     if (workerWindow && !workerWindow.isDestroyed()) {
       workerWindow.webContents.send('amfl:rpc-request', msg);
     } else if (msg.id !== undefined && msg.id !== null) {
@@ -247,98 +226,6 @@ function connectToDaemon() {
 
   socket.on('error', scheduleReconnect);
   socket.on('close', scheduleReconnect);
-}
-
-function openTemporaryAppleLoginWindow() {
-  return new Promise((resolve, reject) => {
-    if (authPopupWindow && !authPopupWindow.isDestroyed()) {
-      authPopupWindow.focus();
-      resolve({ authorized: false, status: 'login_window_open' });
-      return;
-    }
-
-    let settled = false;
-    let pollTimer = null;
-
-    const finish = (ok, payload) => {
-      if (settled) return;
-      settled = true;
-      if (pollTimer) clearInterval(pollTimer);
-      if (authPopupWindow && !authPopupWindow.isDestroyed()) {
-        authPopupWindow.destroy();
-        authPopupWindow = null;
-      }
-      if (ok) resolve(payload);
-      else reject(new Error(payload));
-    };
-
-    authPopupWindow = new BrowserWindow({
-      width: 540,
-      height: 700,
-      show: true,
-      title: 'Sign in with Apple Music',
-      autoHideMenuBar: true,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: true,
-      },
-    });
-
-    authPopupWindow.webContents.setWindowOpenHandler(({ url }) => {
-      if (isAllowedAppleAuthUrl(url)) {
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            width: 500,
-            height: 660,
-            show: true,
-            title: 'Sign in with Apple',
-            autoHideMenuBar: true,
-            webPreferences: {
-              contextIsolation: true,
-              nodeIntegration: false,
-              webSecurity: true,
-            },
-          },
-        };
-      }
-      return { action: 'deny' };
-    });
-
-    authPopupWindow.on('closed', () => {
-      authPopupWindow = null;
-      finish(false, 'Sign-in window closed before authorization completed');
-    });
-
-    // Watch for Apple's `media-user-token` cookie once sign-in finishes
-    pollTimer = setInterval(async () => {
-      try {
-        const cookies = await session.defaultSession.cookies.get({ name: 'media-user-token' });
-        const found = cookies.find((c) => c.value && c.value.length > 20);
-        if (found) {
-          const token = decodeURIComponent(found.value);
-          saveAuth(token, 'us');
-          if (workerWindow && !workerWindow.isDestroyed()) {
-            workerWindow.webContents.send('amfl:rpc-request', {
-              jsonrpc: '2.0',
-              id: null,
-              method: 'auth.apply_token',
-              params: { token },
-            });
-          }
-          sendSocketJson({
-            jsonrpc: '2.0',
-            method: 'event.auth_changed',
-            params: { authorized: true, storefront: 'us' },
-          });
-          finish(true, { authorized: true, storefront: 'us' });
-        }
-      } catch (_) {}
-    }, 800);
-
-    authPopupWindow.loadURL('https://music.apple.com/login');
-  });
 }
 
 function createHeadlessWorkerWindow(workerUrl) {
@@ -424,10 +311,28 @@ function createHeadlessWorkerWindow(workerUrl) {
     });
   });
 
+  workerWindow.webContents.on('will-navigate', (event, target) => {
+    if (target !== workerUrl) event.preventDefault();
+  });
+  workerWindow.webContents.on('render-process-gone', (_event, details) => {
+    rendererReady = false;
+    console.warn('[amfl-worker] Renderer exited:', details.reason);
+    if (socket) socket.destroy();
+    setTimeout(() => {
+      if (workerWindow && !workerWindow.isDestroyed()) workerWindow.reload();
+    }, 2000);
+  });
   workerWindow.loadURL(workerUrl);
 }
 
-ipcMain.handle('amfl:bootstrap-config', async () => {
+ipcMain.handle('amfl:bootstrap-config', async (event) => {
+  if (!workerWindow || workerWindow.isDestroyed() ||
+      event.senderFrame !== workerWindow.webContents.mainFrame) {
+    throw new Error('Unexpected bootstrap caller');
+  }
+  // The renderer has installed its RPC listener before requesting config.
+  rendererReady = true;
+  connectToDaemon();
   const saved = readSavedAuth();
   let developerToken = '';
   try {
@@ -480,7 +385,6 @@ if (!gotLock) {
 
     const workerUrl = await startLocalWorkerServer();
     createHeadlessWorkerWindow(workerUrl);
-    connectToDaemon();
   });
 
   app.on('window-all-closed', (e) => {

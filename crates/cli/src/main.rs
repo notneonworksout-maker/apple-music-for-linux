@@ -9,7 +9,7 @@ fn rpc(method: &str, params: Value) -> Result<Value> {
     let sock = daemon_socket_path();
     let mut stream = UnixStream::connect(&sock)
         .map_err(|e| anyhow!("Cannot connect to apple-music-daemon at {}: {e}", sock.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(if method == "auth.login" { 310 } else { 25 })))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let req = RpcRequest::request(1, method, params);

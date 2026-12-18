@@ -50,7 +50,8 @@ impl WorkerConnection {
             return Err(anyhow!("Headless audio worker disconnected"));
         }
 
-        match tokio::time::timeout(std::time::Duration::from_secs(20), resp_rx).await {
+        let seconds = if method == "auth.login" { 300 } else { 20 };
+        match tokio::time::timeout(std::time::Duration::from_secs(seconds), resp_rx).await {
             Ok(Ok(resp)) => {
                 if let Some(err) = resp.error {
                     Err(anyhow!("Worker RPC error ({}): {}", err.code, err.message))
@@ -199,6 +200,11 @@ struct MediaPlayer2Player {
     state: Arc<DaemonState>,
 }
 
+fn track_path(id: &str) -> String {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    format!("/org/applemusic/track/{}", if safe.is_empty() { "0" } else { &safe })
+}
+
 #[dbus_interface(name = "org.mpris.MediaPlayer2.Player")]
 impl MediaPlayer2Player {
     fn next(&self) {
@@ -243,7 +249,21 @@ impl MediaPlayer2Player {
         });
     }
 
-    fn set_position(&self, _track_id: zbus::zvariant::ObjectPath<'_>, position_us: i64) {
+    fn seek(&self, offset: i64) {
+        let st = self.state.clone();
+        tokio::spawn(async move {
+            let params = json!({ "offset_secs": offset as f64 / 1_000_000.0 });
+            let _ = st.call_worker("playback.seek_relative", params).await;
+        });
+    }
+
+    fn set_position(&self, track_id: zbus::zvariant::ObjectPath<'_>, position_us: i64) {
+        let Ok(track) = self.state.track.read() else { return };
+        if track.id.is_empty() || track_id.as_str() != track_path(&track.id)
+            || position_us < 0 || position_us as f64 > track.duration_secs * 1_000_000.0
+        {
+            return;
+        }
         let secs = (position_us as f64) / 1_000_000.0;
         let st = self.state.clone();
         tokio::spawn(async move {
@@ -298,15 +318,7 @@ impl MediaPlayer2Player {
         let mut map = HashMap::new();
         if let Ok(s) = self.state.track.read() {
             if !s.id.is_empty() {
-                let safe_id: String = s
-                    .id
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                let path_str = format!(
-                    "/org/applemusic/track/{}",
-                    if safe_id.is_empty() { "0" } else { &safe_id }
-                );
+                let path_str = track_path(&s.id);
                 if let Ok(obj) = zbus::zvariant::ObjectPath::try_from(path_str) {
                     map.insert("mpris:trackid".into(), ZValue::from(obj));
                 }
@@ -355,7 +367,7 @@ impl MediaPlayer2Player {
 
     #[dbus_interface(property)]
     fn can_seek(&self) -> bool {
-        true
+        self.state.track.read().map(|t| t.duration_secs > 0.0).unwrap_or(false)
     }
 
     #[dbus_interface(property)]
@@ -516,6 +528,11 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
                             *a = auth;
                         }
                     }
+                    if let Some(sf) = params.get("storefront").and_then(Value::as_str) {
+                        if let Ok(mut storefront) = state.storefront.write() {
+                            *storefront = sf.to_string();
+                        }
+                    }
                     // Immediately push persisted DSP config to headless audio worker
                     if let Ok(cfg) = state.config.read() {
                         if let Ok(dsp_val) = serde_json::to_value(&cfg.dsp) {
@@ -599,10 +616,13 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
     }
 
     writer.abort();
+    worker_conn.pending.lock().await.clear();
     {
         let mut slot = state.worker.lock().await;
         if slot.as_ref().map(|w| Arc::ptr_eq(w, &worker_conn)).unwrap_or(false) {
             *slot = None;
+        } else {
+            return;
         }
     }
     state.broadcast_event("event.worker_status", json!({ "connected": false }));

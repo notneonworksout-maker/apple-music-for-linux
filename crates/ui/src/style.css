@@ -296,3 +296,8 @@ scale.amfl-vol slider {
     color: #ffffff;
     border-color: transparent;
 }
+
+.amfl-skip-btn.amfl-mode-active {
+    color: @accent_color;
+    background-color: alpha(@accent_color, 0.16);
+}

@@ -14,7 +14,10 @@
   let music = null;
   let stateTimer = null;
   let fftTimer = null;
-  let crossfadeActive = false;
+  let fading = false;
+  let loginPromise = null;
+  let initialization;
+  const sources = new WeakMap();
 
   // --- Phase 2: Studio Web Audio API DSP Graph ---
   const dspState = {
@@ -167,7 +170,13 @@
       if (!ctx) return;
       if (ctx.state === 'suspended') ctx.resume().catch(() => {});
       el.crossOrigin = 'anonymous';
-      mediaSource = ctx.createMediaElementSource(el);
+      let source = sources.get(el);
+      if (!source) {
+        source = ctx.createMediaElementSource(el);
+        sources.set(el, source);
+      }
+      if (mediaSource) mediaSource.disconnect();
+      mediaSource = source;
       mediaSource.connect(preampGain);
       attachedAudioEl = el;
     } catch (err) {
@@ -247,33 +256,26 @@
   });
   domObserver.observe(document.documentElement, { childList: true, subtree: true });
 
-  // Smart crossfade controller
+  // Follow playback position. Only MusicKit should advance the queue.
   function tickSmartCrossfade() {
-    if (!music || !music.isPlaying || !crossfadeGain || !audioCtx) return;
-    const cf = Number(dspState.crossfade_secs || 0);
-    if (cf <= 0.1) return;
-
-    const dur = Number(music.currentPlaybackDuration || 0);
-    const pos = Number(music.currentPlaybackTime || 0);
-    const remaining = dur - pos;
-
-    if (dur > cf + 5 && remaining <= cf && remaining > 0.2 && !crossfadeActive) {
-      crossfadeActive = true;
-      const now = audioCtx.currentTime;
-      crossfadeGain.gain.cancelScheduledValues(now);
-      crossfadeGain.gain.setValueAtTime(crossfadeGain.gain.value, now);
-      crossfadeGain.gain.linearRampToValueAtTime(0.05, now + Math.max(0.25, remaining - 0.15));
-      setTimeout(async () => {
-        try {
-          await music.skipToNextItem();
-          const t = audioCtx.currentTime;
-          crossfadeGain.gain.cancelScheduledValues(t);
-          crossfadeGain.gain.setValueAtTime(0.05, t);
-          crossfadeGain.gain.linearRampToValueAtTime(1.0, t + Math.min(2.0, cf * 0.6));
-        } catch (_) {}
-        crossfadeActive = false;
-      }, Math.max(150, (remaining - 0.25) * 1000));
+    if (!crossfadeGain || !audioCtx) return;
+    const seconds = Number(dspState.crossfade_secs);
+    const duration = Number(music.currentPlaybackDuration);
+    const remaining = duration - Number(music.currentPlaybackTime);
+    const fade = dspState.enabled && music.isPlaying && seconds > 0.1 &&
+      duration > seconds + 5 && remaining >= 0 && remaining <= seconds;
+    if (!fade && !fading) return;
+    const gain = crossfadeGain.gain;
+    const now = audioCtx.currentTime;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    if (fade) {
+      gain.linearRampToValueAtTime(0.05, now + Math.max(0.05, remaining));
+    } else {
+      gain.linearRampToValueAtTime(1, now + (music.isPlaying && music.currentPlaybackTime < 1
+        ? Math.min(2, seconds * 0.6) : 0.05));
     }
+    fading = fade;
   }
 
   function emit(method, params) {
@@ -315,6 +317,7 @@
 
   function emitTrackState() {
     if (!music) return;
+    tickSmartCrossfade();
     emit('event.track_state', mapPlaybackState(music));
   }
 
@@ -371,7 +374,6 @@
     stateTimer = setInterval(() => {
       if (music && music.isPlaying) {
         emitTrackState();
-        tickSmartCrossfade();
       }
     }, 500);
 
@@ -399,6 +401,7 @@
     if (method === 'dsp.apply_config') {
       ensureAudioGraph();
       applyDspParams(params);
+      if (music) tickSmartCrossfade();
       return {
         applied: true,
         dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
@@ -421,38 +424,25 @@
       };
     }
 
-    if (!music) {
-      throw new Error('MusicKit is still initializing');
-    }
+    await initialization;
+    if (!music) throw new Error('MusicKit unavailable. Check your connection and developer token.');
 
     switch (method) {
-      case 'auth.apply_token': {
-        const token = params && params.token;
-        if (token) {
-          const boot = await bridge.getBootstrapConfig();
-          music = await window.MusicKit.configure({
-            developerToken: boot.developerToken,
-            musicUserToken: token,
-            app: { name: 'Apple Music for Linux', build: '0.4.0' },
-            bitrate: window.MusicKit.PlaybackBitrate.HIGH,
-            suppressErrorDialog: true,
-          });
-          music.bitrate = window.MusicKit.PlaybackBitrate.HIGH;
-          emit('event.auth_changed', {
-            authorized: Boolean(music.isAuthorized),
-            storefront: music.storefrontId || 'us',
-          });
-          emitTrackState();
-        }
-        return { authorized: Boolean(music && music.isAuthorized) };
-      }
       case 'auth.status':
         return { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' };
       case 'auth.login': {
-        const token = await music.authorize();
-        if (token) bridge.saveAuthToken(token, music.storefrontId || 'us');
-        emit('event.auth_changed', { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' });
-        return { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' };
+        if (!music.isAuthorized) {
+          if (!loginPromise) {
+            loginPromise = music.authorize().then(token => {
+              if (!token || !music.isAuthorized) throw new Error('Apple Music sign-in did not complete');
+              bridge.saveAuthToken(token, music.storefrontId || 'us');
+            }).finally(() => { loginPromise = null; });
+          }
+          await loginPromise;
+        }
+        const status = { authorized: true, storefront: music.storefrontId || 'us' };
+        emit('event.auth_changed', status);
+        return status;
       }
       case 'auth.logout': {
         await music.unauthorize();
@@ -485,8 +475,28 @@
         await music.skipToPreviousItem();
         emitTrackState();
         return { ok: true };
+      case 'playback.toggle_shuffle':
+        music.shuffleMode = music.shuffleMode === 1 ? 0 : 1;
+        emitTrackState();
+        return { shuffle: music.shuffleMode === 1 };
+      case 'playback.cycle_repeat':
+        music.repeatMode = ({ 0: 2, 2: 1, 1: 0 })[music.repeatMode] ?? 0;
+        emitTrackState();
+        return { repeat: mapPlaybackState(music).repeat };
+      case 'playback.seek_relative': {
+        const offset = Number(params?.offset_secs);
+        if (!Number.isFinite(offset)) throw new Error('Invalid seek offset');
+        const target = music.currentPlaybackTime + offset;
+        if (music.currentPlaybackDuration > 0 && target > music.currentPlaybackDuration) {
+          return handleRpc('playback.next', {});
+        }
+        return handleRpc('playback.seek', { position_secs: target });
+      }
       case 'playback.seek': {
-        const secs = Number((params && params.position_secs) || 0);
+        const target = Number(params?.position_secs);
+        if (!Number.isFinite(target)) throw new Error('Invalid seek position');
+        const duration = Number(music.currentPlaybackDuration);
+        const secs = Math.max(0, duration > 0 ? Math.min(duration, target) : target);
         await music.seekToTime(secs);
         emitTrackState();
         return { position_secs: secs };
@@ -599,7 +609,7 @@
   });
 
   window.addEventListener('DOMContentLoaded', () => {
-    initMusicKit().catch((err) => {
+    initialization = initMusicKit().catch((err) => {
       emit('event.error', { message: `MusicKit init failed: ${err.message || err}` });
     });
   });

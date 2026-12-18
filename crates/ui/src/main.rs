@@ -518,11 +518,19 @@ fn build_main_window(
 
     let auth_btn = Button::with_label("Sign in");
     auth_btn.add_css_class("amfl-accent-btn");
-    auth_btn.connect_clicked(|_| {
-        std::thread::spawn(|| {
-            let _ = rpc_call("auth.login", json!({}));
+    let (error_tx, error_rx) = mpsc::channel::<String>();
+    let bind_action = |button: &Button, method: &'static str| {
+        let errors = error_tx.clone();
+        button.connect_clicked(move |_| {
+            let errors = errors.clone();
+            std::thread::spawn(move || {
+                if let Err(err) = rpc_call(method, json!({})) {
+                    let _ = errors.send(err.to_string());
+                }
+            });
         });
-    });
+    };
+    bind_action(&auth_btn, "auth.login");
     header.pack_end(&auth_btn);
 
     let cmd_btn = Button::with_label("Ctrl+K Search");
@@ -1105,25 +1113,47 @@ fn build_main_window(
     let next_btn = Button::from_icon_name("media-skip-forward-symbolic");
     next_btn.add_css_class("amfl-skip-btn");
 
-    prev_btn.connect_clicked(|_| {
-        std::thread::spawn(|| {
-            let _ = rpc_call("playback.previous", json!({}));
-        });
-    });
-    play_btn.connect_clicked(|_| {
-        std::thread::spawn(|| {
-            let _ = rpc_call("playback.toggle", json!({}));
-        });
-    });
-    next_btn.connect_clicked(|_| {
-        std::thread::spawn(|| {
-            let _ = rpc_call("playback.next", json!({}));
-        });
-    });
+    let shuffle_btn = Button::from_icon_name("media-playlist-shuffle-symbolic");
+    let repeat_btn = Button::from_icon_name("media-playlist-repeat-symbolic");
+    for button in [&shuffle_btn, &repeat_btn] {
+        button.add_css_class("amfl-skip-btn");
+    }
+    let update_modes = {
+        let shuffle = shuffle_btn.clone();
+        let repeat = repeat_btn.clone();
+        move |track: &LiveTrackState| {
+            for (button, active) in [(&shuffle, track.shuffle), (&repeat, matches!(track.repeat.as_str(), "one" | "all"))] {
+                if active {
+                    button.add_css_class("amfl-mode-active");
+                } else {
+                    button.remove_css_class("amfl-mode-active");
+                }
+            }
+            shuffle.set_tooltip_text(Some(if track.shuffle { "Shuffle on" } else { "Shuffle off" }));
+            repeat.set_icon_name(if track.repeat == "one" {
+                "media-playlist-repeat-song-symbolic"
+            } else {
+                "media-playlist-repeat-symbolic"
+            });
+            repeat.set_tooltip_text(Some(match track.repeat.as_str() {
+                "one" => "Repeat one",
+                "all" => "Repeat all",
+                _ => "Repeat off",
+            }));
+        }
+    };
+    update_modes(&LiveTrackState::default());
+    bind_action(&shuffle_btn, "playback.toggle_shuffle");
+    bind_action(&repeat_btn, "playback.cycle_repeat");
+    bind_action(&prev_btn, "playback.previous");
+    bind_action(&play_btn, "playback.toggle");
+    bind_action(&next_btn, "playback.next");
 
+    ctrl_row.append(&shuffle_btn);
     ctrl_row.append(&prev_btn);
     ctrl_row.append(&play_btn);
     ctrl_row.append(&next_btn);
+    ctrl_row.append(&repeat_btn);
 
     let scrub_row = GtkBox::new(Orientation::Horizontal, 8);
     scrub_row.set_valign(Align::Center);
@@ -1177,12 +1207,38 @@ fn build_main_window(
     vol_scale.set_value(1.0);
     vol_scale.set_width_request(86);
     vol_scale.add_css_class("amfl-vol");
-    vol_scale.connect_value_changed(|s| {
-        let v = s.value();
-        std::thread::spawn(move || {
-            let _ = rpc_call("playback.set_volume", json!({ "volume": v }));
-        });
+    // Keep commands ordered and collapse slider motion while the worker is busy.
+    let (volume_tx, volume_rx) = mpsc::channel::<f64>();
+    let volume_errors = error_tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(first) = volume_rx.recv() {
+            let volume = volume_rx.try_iter().last().unwrap_or(first);
+            if let Err(err) = rpc_call("playback.set_volume", json!({ "volume": volume })) {
+                let _ = volume_errors.send(err.to_string());
+            }
+        }
     });
+    let volume_handler = vol_scale.connect_value_changed(move |s| {
+        let _ = volume_tx.send(s.value());
+    });
+    let sync_volume = {
+        let slider = vol_scale.clone();
+        let icon = vol_icon.clone();
+        move |volume: f64| {
+            slider.block_signal(&volume_handler);
+            slider.set_value(volume);
+            slider.unblock_signal(&volume_handler);
+            icon.set_icon_name(Some(if volume <= 0.0 {
+                "audio-volume-muted-symbolic"
+            } else if volume < 0.33 {
+                "audio-volume-low-symbolic"
+            } else if volume < 0.67 {
+                "audio-volume-medium-symbolic"
+            } else {
+                "audio-volume-high-symbolic"
+            }));
+        }
+    };
 
     let lyrics_quick_btn = Button::from_icon_name("format-justify-center-symbolic");
     lyrics_quick_btn.add_css_class("amfl-skip-btn");
@@ -1211,7 +1267,9 @@ fn build_main_window(
     player_bar.set_end_widget(Some(&right_col));
     outer.append(&player_bar);
 
-    win.set_content(Some(&outer));
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&outer));
+    win.set_content(Some(&toasts));
 
     let initial_layout = layout_rc.borrow().active;
     apply_layout_fn(initial_layout);
@@ -1403,13 +1461,25 @@ fn build_main_window(
     let sb_pl_rx_rc = Rc::new(sb_pl_rx);
 
     glib::timeout_add_local(Duration::from_millis(45), move || {
+        while let Ok(message) = error_rx.try_recv() {
+            toasts.add_toast(adw::Toast::new(&glib::markup_escape_text(&message)));
+        }
         // 0. Live Daemon Status & RAM indicator
         while let Ok(snap) = snap_rx_rc.try_recv() {
             if snap.connected {
                 let total_mb = (snap.daemon_rss_mb + self_rss_mb()).round() as u32;
-                status_dot.remove_css_class("amfl-status-dot-warn");
-                status_dot.add_css_class("amfl-status-dot-ok");
-                status_lbl.set_text(&format!("Daemon Connected • {total_mb} MB"));
+                update_modes(&snap.track);
+                sync_volume(snap.track.volume);
+                auth_btn.set_sensitive(snap.worker_connected && !snap.authorized);
+                if snap.worker_connected {
+                    status_dot.remove_css_class("amfl-status-dot-warn");
+                    status_dot.add_css_class("amfl-status-dot-ok");
+                    status_lbl.set_text(&format!("Connected • {total_mb} MB"));
+                } else {
+                    status_dot.remove_css_class("amfl-status-dot-ok");
+                    status_dot.add_css_class("amfl-status-dot-warn");
+                    status_lbl.set_text("Audio worker offline");
+                }
                 auth_btn.set_label(if snap.authorized { "✓ Signed In" } else { "Sign in" });
 
                 if snap.authorized && !sidebar_playlists_loaded.get() {
@@ -1438,6 +1508,7 @@ fn build_main_window(
             } else {
                 status_dot.remove_css_class("amfl-status-dot-ok");
                 status_dot.add_css_class("amfl-status-dot-warn");
+                auth_btn.set_sensitive(false);
                 status_lbl.set_text("Daemon Offline");
             }
         }
@@ -1446,6 +1517,8 @@ fn build_main_window(
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 DaemonEvent::TrackState(t) => {
+                    update_modes(&t);
+                    sync_volume(t.volume);
                     let title = if t.title.is_empty() {
                         "Apple Music"
                     } else {
@@ -1530,6 +1603,7 @@ fn build_main_window(
                 }
                 DaemonEvent::Fft(bars) => bar_viz.update_bars(&bars),
                 DaemonEvent::AuthChanged { authorized } => {
+                    auth_btn.set_sensitive(!authorized);
                     auth_btn.set_label(if authorized { "✓ Signed In" } else { "Sign in" });
                     if authorized {
                         sidebar_playlists_loaded.set(false);
@@ -1689,6 +1763,8 @@ fn build_main_window(
         if layout_rc.borrow().idle_visualizer_mode {
             let idle = last_activity.get().elapsed()
                 >= Duration::from_secs(layout_rc.borrow().idle_timeout_secs);
+            shuffle_btn.set_visible(!idle);
+            repeat_btn.set_visible(!idle);
             prev_btn.set_visible(!idle);
             next_btn.set_visible(!idle);
         }
