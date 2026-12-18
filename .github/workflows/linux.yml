@@ -1,0 +1,20 @@
+name: Linux checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  playback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --check shell/worker.js && node shell/worker.test.js
+      - run: bash scripts/test-launch.sh
+
+  rust:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - run: dnf install -y git gcc cargo rust pkgconf-pkg-config gtk4-devel libadwaita-devel gtk4-layer-shell-devel
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
