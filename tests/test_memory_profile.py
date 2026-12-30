@@ -46,6 +46,24 @@ class TestProfile(unittest.TestCase):
         self.assertNotIn(30,[x["pid"] for x in result["processes"]])
         self.assertIn("other tabs",result["scope_note"])
 
+    def test_missing_requested_browser_does_not_certify_native_total(self):
+        ps = {10: proc(10,1,["apple-music-daemon"])}
+        result = m.report(ps,root,browser_pid=99)
+        self.assertFalse(result["scope_complete"])
+        self.assertFalse(result["pss_complete"])
+        self.assertFalse(result["rss_complete"])
+    def test_browser_pid_reuse_is_incomplete(self):
+        old = {20: proc(20,1,["firefox"],start=1)}
+        new = {20: proc(20,1,["firefox"],start=2)}
+        result = m.report(new,root,old,1,100,browser_pid=20)
+        self.assertFalse(result["browser_identity_stable"])
+        self.assertFalse(result["pss_complete"])
+    def test_browser_tree_follows_intermediate_helpers(self):
+        ps = {20: proc(20,1,["firefox"]),21: proc(21,20,["helper"]),
+              22: proc(22,21,["firefox"]),23: proc(23,20,["firefox"])}
+        result = m.report(ps,root,browser_pid=22)
+        self.assertEqual(result["browser_root_pid"],20)
+        self.assertEqual(result["process_count"],4)
     def test_missing_pss_not_replaced_by_rss(self):
         ps = {10: proc(10, 1, ["apple-music-daemon"], pss=None),
               11: proc(11, 10, ["electron", "--type=renderer"], pss=300)}

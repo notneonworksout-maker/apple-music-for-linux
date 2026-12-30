@@ -97,12 +97,15 @@ def browser_root(processes, selected_pid):
     if not current or not current.argv or Path(current.argv[0]).name.lower() not in BROWSER_BINARIES:
         return None
     visited = set()
+    root = current.pid
     while current.pid not in visited:
         visited.add(current.pid)
         parent = processes.get(current.ppid)
-        if (not parent or parent.uid != current.uid or parent.start > current.start or
-                not parent.argv or Path(parent.argv[0]).name.lower() not in BROWSER_BINARIES):
-            return current.pid
+        if not parent or parent.uid != current.uid or parent.start > current.start:
+            return root
+        if parent.argv and Path(parent.argv[0]).name.lower() in BROWSER_BINARIES:
+            root = parent.pid
+        # A launcher/helper can be between the MPRIS owner and browser root.
         current = parent
     return None
 
@@ -176,16 +179,23 @@ def report(processes, project, earlier=None, seconds=None, ticks_per_sec=None, b
     browser_rows = [row for row in rows if row["role"].startswith("browser/")]
     native_rows = [row for row in rows if not row["role"].startswith("browser/")]
     root_pid = browser_root(processes, browser_pid)
+    old_root = browser_root(earlier,browser_pid) if earlier is not None else None
+    browser_identity_stable = (browser_pid is None or earlier is None or
+        (root_pid is not None and root_pid == old_root and
+         processes[browser_pid].start == earlier[browser_pid].start and
+         processes[root_pid].start == earlier[root_pid].start))
+    scope_complete = bool(rows) and (browser_pid is None or (root_pid is not None and browser_identity_stable))
     return {"process_count": len(rows), "pss_known_kib": sum(pss_known),
             "browser_pid_requested": browser_pid, "browser_root_pid": root_pid,
             "browser_subtree_included": root_pid is not None,
+            "browser_identity_stable": browser_identity_stable, "scope_complete": scope_complete,
             "native_pss_known_kib": sum(r["pss_kib"] for r in native_rows if r["pss_kib"] is not None),
             "browser_pss_known_kib": sum(r["pss_kib"] for r in browser_rows if r["pss_kib"] is not None),
-            "scope_note": "Selected full browser subtree; includes other tabs. Not marginal Apple Music PSS." if root_pid is not None else "Native application scope only; external browser not included.",
-            "pss_complete": len(pss_known) == len(rows),
-            "rss_known_kib": sum(rss_known), "rss_complete": len(rss_known) == len(rows),
+            "scope_note": "Observed selected browser process subtree; includes other tabs. Not marginal Apple Music PSS." if root_pid is not None else ("Requested browser unavailable; total scope incomplete." if browser_pid is not None else "Native application scope only; external browser not included."),
+            "pss_complete": scope_complete and len(pss_known) == len(rows),
+            "rss_known_kib": sum(rss_known), "rss_complete": scope_complete and len(rss_known) == len(rows),
             "cpu_percent_known": round(sum(cpu_known), 2) if earlier is not None else None,
-            "cpu_complete": cpu_complete, "processes": rows}
+            "cpu_complete": scope_complete and cpu_complete, "processes": rows}
 
 
 def human(result):
