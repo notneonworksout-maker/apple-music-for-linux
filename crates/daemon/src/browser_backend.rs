@@ -109,6 +109,9 @@ fn plan_action(method: &str, params: &Value, flags: &ControlCapabilities,
         }
         "playback.seek" if flags.seek => {
             let id = track_id.ok_or_else(|| anyhow!("No seekable track is reported"))?;
+            if let Some(expected)=params.get("expected_track_id").and_then(Value::as_str){
+                if id.as_str()!=expected{bail!("Media track changed; refresh and retry seek explicitly");}
+            }
             let pos = params.get("position_secs").and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0 && duration > 0.0 && *v <= duration)
                 .ok_or_else(|| anyhow!("Position outside reported track duration"))?;
@@ -332,6 +335,8 @@ mod tests {
         let id=OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/track/1").unwrap();
         assert!(matches!(plan_action("playback.seek",&json!({"position_secs":3}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).unwrap(),Action::Position(_,3_000_000)));
         assert!(plan_action("playback.seek",&json!({"position_secs":61}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).is_err());
+        assert!(plan_action("playback.seek",&json!({"position_secs":3,"expected_track_id":"/stale"}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).is_err());
+        assert!(matches!(plan_action("playback.seek",&json!({"position_secs":3,"expected_track_id":id.as_str()}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).unwrap(),Action::Position(_,3_000_000)));
     }
 }
 
