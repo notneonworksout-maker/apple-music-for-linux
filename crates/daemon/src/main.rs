@@ -575,8 +575,14 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
     let writer = tokio::spawn(async move {
         while let Some(mut line) = rx.recv().await {
             line.push('\n');
-            if write_half.write_all(line.as_bytes()).await.is_err() ||
-                write_half.flush().await.is_err() {
+            let write = async {
+                write_half.write_all(line.as_bytes()).await?;
+                write_half.flush().await
+            };
+            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),write).await,Ok(Ok(()))) {
+                // A partially written frame cannot be retried safely.
+                // Retire the stalled worker, fail all waiters, and let a
+                // fresh connection re-establish backend readiness.
                 writer_conn.close();
                 break;
             }
@@ -1660,6 +1666,29 @@ mod stream_tests {
             assert!(tokio::time::timeout(Duration::from_secs(2),peer.lines.next_line()).await.unwrap().unwrap().is_none());
             tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_optional_worker_write_retires_connection_and_fails_pending_rpc() {
+        let state=state();
+        let (daemon,peer)=UnixStream::pair().unwrap();
+        let handler=tokio::spawn(handle_worker_stream(daemon,state.clone()));
+        let mut peer=Peer::new(peer);
+        wait_phase(&state,"initializing").await;
+        peer.send(json!({"jsonrpc":"2.0","method":"event.ready","params":{"authorized":true,"storefront":"in"}})).await;
+        wait_phase(&state,"ready").await;
+        let conn=state.worker.lock().await.clone().unwrap();
+        let mut closed=conn.subscribe_closed();
+        // Peer remains connected but never reads the daemon's outgoing data.
+        // This synthetic payload exceeds a Unix socket's ordinary send buffer.
+        let pending=tokio::spawn(async move {conn.call("test.fixture",json!({"data":"x".repeat(1024*1024)})).await});
+        tokio::time::timeout(Duration::from_secs(3),closed.wait_for(|v|*v)).await
+            .expect("a stalled write must close its worker within the grace window").unwrap();
+        assert!(pending.await.unwrap().is_err());
+        wait_phase(&state,"disconnected").await;
+        assert!(!state.is_worker_connected().await);
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
     }
 
 }
