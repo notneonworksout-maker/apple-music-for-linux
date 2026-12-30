@@ -21,11 +21,14 @@ pub enum DaemonEvent {
 }
 
 pub fn rpc_call(method: &str, params: Value) -> Result<Value> {
+    rpc_call_with_timeout(method,params,Duration::from_secs(15),Duration::from_secs(5))
+}
+pub fn rpc_call_with_timeout(method:&str,params:Value,read:Duration,write:Duration)->Result<Value>{
     let sock = daemon_socket_path();
     let mut stream = UnixStream::connect(&sock)
         .map_err(|e| anyhow!("Cannot connect to apple-music-daemon ({}): {e}", sock.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(read))?;
+    stream.set_write_timeout(Some(write))?;
 
     let req = RpcRequest::request(1, method, params);
     let mut line = serde_json::to_string(&req)?;

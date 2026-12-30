@@ -1,7 +1,7 @@
 //! Lumen native instrument shell. The backend owns real media state, the visual
 //! canvas never fabricates a successful playback or account login.
 use crate::lumen_visual::{self,Action,Assets,Hit,Mode,Model,Motion,W,H};
-use crate::rpc_client::rpc_call;
+use crate::rpc_client::rpc_call_with_timeout;
 use am_core::frontend::{FrontendSnapshot,APPLE_MUSIC_WEB_URL,FRONTEND_POLL_INTERVAL_MS};
 use gtk4::{gdk,gio,glib,DrawingArea,EventControllerKey,EventControllerMotion,GestureClick};
 use gtk4::prelude::*;
@@ -11,15 +11,35 @@ use serde_json::{json,Value};
 use std::cell::{Cell,RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self,SyncSender,RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration,Instant};
 
-enum Request{Discover,Select(String),Clear,Control(&'static str,Value)}
+enum Request{Discover,Select(String),Clear(String),Control(String,&'static str,Value)}
+struct TimedRequest{request:Request,enqueued:Instant}
+const INTENT_TTL:Duration=Duration::from_millis(750);
+impl TimedRequest{
+    fn fresh_at(&self,now:Instant)->bool{now.saturating_duration_since(self.enqueued)<INTENT_TTL}
+}
+fn rpc_call(method:&str,params:Value)->anyhow::Result<Value>{
+    rpc_call_with_timeout(method,params,Duration::from_secs(6),Duration::from_secs(1))
+}
 enum Update{Status(FrontendSnapshot),Browsers(Vec<String>),Feedback(String)}
 
-fn worker(rx:mpsc::Receiver<Request>,tx:SyncSender<Update>){
+fn status_update(tx:&SyncSender<Update>)->bool{
+    let mut status=rpc_call("lumen.status",json!({})).and_then(|v|Ok(serde_json::from_value::<FrontendSnapshot>(v)?))
+        .unwrap_or_else(|e|FrontendSnapshot::from_browser_status(&json!({"error":e.to_string()})));
+    if status.phase==am_core::frontend::SessionPhase::Ready&&status.selection_id.is_none(){
+        status=FrontendSnapshot::from_browser_status(&json!({"error":"This Lumen controller requires a daemon with guarded media controls; update/restart it."}));
+    }
+    tx.send(Update::Status(status)).is_ok()
+}
+fn worker(rx:mpsc::Receiver<TimedRequest>,tx:SyncSender<Update>){
+    if !status_update(&tx){return}
     loop{
         match rx.recv_timeout(Duration::from_millis(FRONTEND_POLL_INTERVAL_MS as u64)){
-            Ok(Request::Discover)=>{
+            Ok(item) if !item.fresh_at(Instant::now())=>{
+                if tx.send(Update::Feedback("Control expired before dispatch; retry explicitly.".into())).is_err(){return}
+            }
+            Ok(TimedRequest{request:Request::Discover,..})=>{
                 match rpc_call("browser.list",json!({})){
                     Ok(result)=>{
                         let names=result["browsers"].as_array().into_iter().flatten()
@@ -29,11 +49,11 @@ fn worker(rx:mpsc::Receiver<Request>,tx:SyncSender<Update>){
                     Err(e)=>if tx.send(Update::Feedback(e.to_string())).is_err(){return}
                 }
             }
-            Ok(request)=>{
+            Ok(TimedRequest{request,..})=>{
                 let result=match request{
                     Request::Select(name)=>rpc_call("browser.select",json!({"name":name,"confirmed":true})),
-                    Request::Clear=>rpc_call("browser.clear",json!({})),
-                    Request::Control(method,params)=>rpc_call(method,params),
+                    Request::Clear(selection_id)=>rpc_call("lumen.clear",json!({"selection_id":selection_id})),
+                    Request::Control(selection_id,method,params)=>rpc_call("lumen.control",json!({"selection_id":selection_id,"method":method,"params":params})),
                     Request::Discover=>unreachable!(),
                 };
                 let message=match result{Ok(_)=>"Request accepted; awaiting reported state.".into(),Err(e)=>e.to_string()};
@@ -42,9 +62,7 @@ fn worker(rx:mpsc::Receiver<Request>,tx:SyncSender<Update>){
             Err(RecvTimeoutError::Timeout)=>{},
             Err(RecvTimeoutError::Disconnected)=>return,
         }
-        let status=rpc_call("lumen.status",json!({})).and_then(|v|Ok(serde_json::from_value::<FrontendSnapshot>(v)?))
-            .unwrap_or_else(|e|FrontendSnapshot::from_browser_status(&json!({"error":e.to_string()})));
-        if tx.send(Update::Status(status)).is_err(){return}
+        if !status_update(&tx){return}
     }
 }
 
@@ -103,10 +121,14 @@ fn edit_profile(area:&DrawingArea,model:Rc<RefCell<Model>>){
     dialog.present();
 }
 
-fn queue(tx:&SyncSender<Request>,request:Request,model:&mut Model){
-    if tx.try_send(request).is_err(){model.feedback="Control queue busy; retry explicitly.".into();}
+fn queue(tx:&SyncSender<TimedRequest>,request:Request,model:&mut Model){
+    if tx.try_send(TimedRequest{request,enqueued:Instant::now()}).is_err(){model.feedback="Control queue busy; retry explicitly.".into();}
+    else{model.feedback="Request queued; not yet confirmed.".into();}
 }
-fn request_action(a:&Action,x:f64,_y:f64,model:&mut Model,tx:&SyncSender<Request>){
+fn control(tx:&SyncSender<TimedRequest>,method:&'static str,params:Value,model:&mut Model){
+    if let Some(id)=model.status.selection_id.clone(){queue(tx,Request::Control(id,method,params),model);}
+}
+fn request_action(a:&Action,x:f64,_y:f64,model:&mut Model,tx:&SyncSender<TimedRequest>){
     match a {
         Action::Mode(mode)=>model.mode=*mode,
         Action::OpenCase=>model.toggle_case(),
@@ -132,16 +154,17 @@ fn request_action(a:&Action,x:f64,_y:f64,model:&mut Model,tx:&SyncSender<Request
         Action::Confirm=>if let Some(name)=model.browser_choice.clone().filter(|name|model.browsers.contains(name)){
             queue(tx,Request::Select(name),model);
         },
-        Action::Disconnect=>queue(tx,Request::Clear,model),
-        Action::Toggle=>if model.ready()&&model.status.capabilities.toggle{queue(tx,Request::Control("playback.toggle",json!({})),model)},
-        Action::Previous=>if model.ready()&&model.status.capabilities.previous{queue(tx,Request::Control("playback.previous",json!({})),model)},
-        Action::Next=>if model.ready()&&model.status.capabilities.next{queue(tx,Request::Control("playback.next",json!({})),model)},
+        Action::Disconnect=>if let Some(id)=model.status.selection_id.clone(){queue(tx,Request::Clear(id),model)},
+        Action::Toggle=>if model.ready()&&model.status.capabilities.toggle{control(tx,"playback.toggle",json!({}),model)},
+        Action::Previous=>if model.ready()&&model.status.capabilities.previous{control(tx,"playback.previous",json!({}),model)},
+        Action::Next=>if model.ready()&&model.status.capabilities.next{control(tx,"playback.next",json!({}),model)},
         Action::Seek(_)=>if model.ready()&&model.status.capabilities.seek{
-            let duration=model.status.track.as_ref().map(|t|t.duration_secs).unwrap_or(0.0);
-            if duration>0.0{queue(tx,Request::Control("playback.seek",json!({"position_secs":duration*((x-489.0)/390.0).clamp(0.0,1.0)})),model)}
+            if let Some(track)=model.status.track.as_ref().filter(|t|t.duration_secs>0.0&&!t.id.is_empty()){
+                control(tx,"playback.seek",json!({"position_secs":track.duration_secs*((x-489.0)/390.0).clamp(0.0,1.0),"expected_track_id":track.id}),model);
+            }
         },
         Action::Volume(_)=>if model.ready()&&model.status.capabilities.volume{
-            queue(tx,Request::Control("playback.set_volume",json!({"volume":((x-1292.0)/101.0).clamp(0.0,1.0)})),model)
+            control(tx,"playback.set_volume",json!({"volume":((x-1292.0)/101.0).clamp(0.0,1.0)}),model)
         },
         Action::EditProfile=>{},
     }
@@ -188,7 +211,7 @@ pub(crate) fn build(app:&adw::Application){
         let cache=RefCell::new(lumen_visual::SceneCache::default());
         area.set_draw_func(move|_,cr,w,h|{*hits.borrow_mut()=lumen_visual::render_cached(&mut cache.borrow_mut(),cr,&assets,&model.borrow(),w as f64,h as f64);});
     }
-    let (tx,rx)=mpsc::sync_channel(8);let (updates,out)=mpsc::sync_channel(8);
+    let (tx,rx)=mpsc::sync_channel(1);let (updates,out)=mpsc::sync_channel(8);
     std::thread::spawn(move||worker(rx,updates));
     let click=GestureClick::new();
     {
@@ -268,6 +291,11 @@ pub(crate) fn build(app:&adw::Application){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn abandoned_control_expires_before_dispatch(){
+        let start=Instant::now();let item=TimedRequest{request:Request::Discover,enqueued:start};
+        assert!(item.fresh_at(start+Duration::from_millis(749)));
+        assert!(!item.fresh_at(start+Duration::from_millis(750)));
+    }
     #[test]fn stale_browser_hit_does_not_select_replacement(){
         let mut m=Model::default();
         let (tx,rx)=mpsc::sync_channel(8);
@@ -278,7 +306,7 @@ mod tests{
         request_action(&Action::SelectBrowser("new".into()),0.0,0.0,&mut m,&tx);
         assert!(rx.try_recv().is_err()); // selection alone never dispatches
         request_action(&Action::Confirm,0.0,0.0,&mut m,&tx);
-        assert!(matches!(rx.try_recv(),Ok(Request::Select(name)) if name=="new"));
+        assert!(matches!(rx.try_recv(),Ok(TimedRequest{request:Request::Select(name),..}) if name=="new"));
     }
     #[test]fn transport_is_fail_closed_until_ready_and_capable(){
         let mut m=Model::default();let (tx,rx)=mpsc::sync_channel(8);
@@ -289,6 +317,6 @@ mod tests{
         m=Model::preview(false);m.status.capabilities.next=false;
         request_action(&Action::Next,0.0,0.0,&mut m,&tx);assert!(rx.try_recv().is_err());
         request_action(&Action::Toggle,0.0,0.0,&mut m,&tx);
-        assert!(matches!(rx.try_recv(),Ok(Request::Control("playback.toggle",_))));
+        assert!(matches!(rx.try_recv(),Ok(TimedRequest{request:Request::Control(_,"playback.toggle",_),..})));
     }
 }

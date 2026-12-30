@@ -61,7 +61,7 @@ impl Model{
     pub fn preview(profile:bool)->Self{
         let mut m=Self::default();m.fixture=true;
         m.status=FrontendSnapshot::from_browser_status(&json!({
-            "selected":"org.mpris.MediaPlayer2.firefox.fixture", "source_confirmed":true,"source_other":false,"can_control":true,
+            "selected":"org.mpris.MediaPlayer2.firefox.fixture", "source_confirmed":true,"source_other":false,"can_control":true,"selection_id":"00000000000000000000000000000001",
             "capabilities":{"play":true,"pause":true,"toggle":true,"stop":true,"next":true,"previous":true,"seek":true,"volume":true},
             "track":{"id":"/fixture/track/1","title":"New Light","artist":"North Window","album":"Blue Reverie","duration_secs":278.0,"position_secs":74.0,"status":"Playing","volume":0.72}
         }));
@@ -69,7 +69,7 @@ impl Model{
         if profile{m.mode=Mode::Profile;m.browsers=vec!["org.mpris.MediaPlayer2.firefox.fixture".into()];m.browser_choice=m.browsers.first().cloned();}
         m
     }
-    pub fn ready(&self)->bool{self.status.phase==SessionPhase::Ready&&self.status.can_control}
+    pub fn ready(&self)->bool{self.status.phase==SessionPhase::Ready&&self.status.can_control&&self.status.selection_id.is_some()}
     pub fn playing(&self)->bool{self.ready()&&self.status.track.as_ref().map(|t|t.status=="Playing").unwrap_or(false)}
     pub fn animation_active(&self)->bool{
         self.motion!=Motion::Reduced&&(self.pending_album.is_some()||(self.open-if self.target_open{1.0}else{0.0}).abs()>0.001||
