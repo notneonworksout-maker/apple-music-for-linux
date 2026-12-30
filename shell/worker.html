@@ -160,21 +160,6 @@
     return audioCtx;
   }
 
-  function attachAudioElement(el) {
-    if (!el || el === attachedAudioEl) return;
-    try {
-      const ctx = ensureAudioGraph();
-      if (!ctx) return;
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-      el.crossOrigin = 'anonymous';
-      mediaSource = ctx.createMediaElementSource(el);
-      mediaSource.connect(preampGain);
-      attachedAudioEl = el;
-    } catch (err) {
-      emit('event.error', { message: `DSP attach warning: ${err.message || err}` });
-    }
-  }
-
   function applyDspParams(cfg) {
     if (!cfg) return;
     Object.assign(dspState, cfg);
@@ -241,24 +226,8 @@
     }, 50); // Preserve the 20 Hz visualizer only while it is active.
   }
 
-  // Automatically intercept MusicKit's dynamically created <audio> element
-  const origPlay = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function () {
-    if (this.tagName === 'AUDIO') {
-      attachAudioElement(this);
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-    }
-    return origPlay.apply(this, arguments);
-  };
-
-  const domObserver = new MutationObserver(() => {
-    const el = document.querySelector('audio');
-    if (el && el !== attachedAudioEl) attachAudioElement(el);
-  });
-  domObserver.observe(document.documentElement, { childList: true, subtree: true });
-
+  // Provider-managed playback stays in MusicKit. Do not intercept the
+  // protected media element or route its decoded audio through custom DSP.
   // Smart crossfade controller
   function tickSmartCrossfade() {
     if (!music || !music.isPlaying || !crossfadeGain || !audioCtx) return;
@@ -321,7 +290,7 @@
       volume: Number(typeof mk.volume === 'number' ? mk.volume : 1.0),
       shuffle: Boolean(mk.shuffleMode === 1),
       repeat: repeatMap[mk.repeatMode] || 'none',
-      bitrate: 256,
+      bitrate: 0, // provider-requested HIGH is not a measured stream bitrate
     };
   }
 
@@ -332,8 +301,7 @@
   }
 
   async function initMusicKit() {
-    ensureAudioGraph();
-
+    // The main playback path must not depend on the optional DSP graph.
     const boot = await bridge.getBootstrapConfig();
     if (!window.MusicKit) {
       throw new Error('MusicKit JS v3 failed to load');
@@ -365,8 +333,6 @@
     ];
     for (const ev of syncEvents) {
       music.addEventListener(ev, () => {
-        const el = document.querySelector('audio');
-        if (el) attachAudioElement(el);
         emitTrackState();
       });
     }
@@ -391,7 +357,8 @@
 
     emit('event.ready', {
       widevine_version: boot.widevineVersion || 'castlabs-ecs',
-      bitrate: 256,
+      bitrate: 0,
+      requested_quality: 'high',
       authorized: Boolean(music.isAuthorized),
       storefront: music.storefrontId || 'us',
       dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
@@ -403,7 +370,8 @@
     if (method === 'worker.ping') {
       return {
         ok: true,
-        bitrate: 256,
+        bitrate: 0,
+        requested_quality: 'high',
         authorized: Boolean(music && music.isAuthorized),
         dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
         audio_attached: Boolean(attachedAudioEl),
@@ -411,28 +379,14 @@
     }
 
     if (method === 'dsp.apply_config') {
-      ensureAudioGraph();
+      // Keep preferences, but report the actual unsupported capability.
+      // Do not intercept provider-managed protected playback.
       applyDspParams(params);
-      return {
-        applied: true,
-        dsp_ready: Boolean(audioCtx && eqFilters.length === 10),
-        sample_rate: audioCtx ? audioCtx.sampleRate : 0,
-        active_preset: dspState.active_preset,
-        bands_db: dspState.bands_db,
-        soundcheck: dspState.soundcheck,
-        spatializer: dspState.spatializer,
-      };
+      return { applied: false, dsp_ready: false, reason: 'provider_managed_audio' };
     }
 
     if (method === 'dsp.get_fft_snapshot') {
-      ensureAudioGraph();
-      const bars = sampleFftBars(Number((params && params.bars) || 24));
-      emit('event.fft', { bars });
-      return {
-        fft_size: analyser ? analyser.fftSize : 0,
-        sample_rate: audioCtx ? audioCtx.sampleRate : 0,
-        bars,
-      };
+      return { fft_size: 0, sample_rate: 0, bars: [], reason: 'provider_managed_audio' };
     }
 
     if (!music) {
@@ -440,26 +394,6 @@
     }
 
     switch (method) {
-      case 'auth.apply_token': {
-        const token = params && params.token;
-        if (token) {
-          const boot = await bridge.getBootstrapConfig();
-          music = await window.MusicKit.configure({
-            developerToken: boot.developerToken,
-            musicUserToken: token,
-            app: { name: 'Apple Music for Linux', build: '0.4.0' },
-            bitrate: window.MusicKit.PlaybackBitrate.HIGH,
-            suppressErrorDialog: true,
-          });
-          music.bitrate = window.MusicKit.PlaybackBitrate.HIGH;
-          emit('event.auth_changed', {
-            authorized: Boolean(music.isAuthorized),
-            storefront: music.storefrontId || 'us',
-          });
-          emitTrackState();
-        }
-        return { authorized: Boolean(music && music.isAuthorized) };
-      }
       case 'auth.status':
         return { authorized: Boolean(music.isAuthorized), storefront: music.storefrontId || 'us' };
       case 'auth.login': {

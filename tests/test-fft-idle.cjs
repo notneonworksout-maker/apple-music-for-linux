@@ -6,7 +6,7 @@ const path = require('node:path');
 
 const html = fs.readFileSync(path.join(__dirname, '../shell/worker.html'), 'utf8');
 const begin = html.indexOf('  function syncFftLoop()');
-const end = html.indexOf('  // Automatically intercept', begin);
+const end = html.indexOf('  // Provider-managed playback', begin);
 assert.ok(begin >= 0 && end > begin);
 // Exercise the exact installed worker function with synthetic state and clocks,
 // without Electron, MusicKit, network, credentials or audio.

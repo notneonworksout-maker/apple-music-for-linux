@@ -107,7 +107,8 @@ test('worker uses receiver generation and exact renderer IPC response sender', (
   assert.match(source, /rpcRouter\.begin\(connection\)/);
   assert.match(source, /if \(!rpcRouter\.isCurrent\(connection\)\) return/);
   assert.match(source, /rpcRouter\.forward\(connection, msg,/);
-  assert.match(source, /event\.sender !== workerWindow\.webContents/);
+  assert.match(source, /event\.sender === workerWindow\.webContents/);
+  assert.match(source, /ipcMain\.on\('amfl:rpc-response', \(event, resp\) => \{\s+if \(!isWorkerSender\(event\)\) return/);
   assert.match(source, /rpcRouter\.complete\(resp\)/);
   assert.match(source, /if \(!rpcRouter\.retire\(connection\)\) return/);
 });
