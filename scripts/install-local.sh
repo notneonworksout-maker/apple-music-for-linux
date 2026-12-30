@@ -19,12 +19,12 @@ install -m 755 "$DAEMON_SRC" "$HOME/.local/bin/apple-music-daemon"
 [ -f "$TUI_SRC" ] && install -m 755 "$TUI_SRC" "$HOME/.local/bin/am-tui"
 chmod +x "$ROOT_DIR/scripts/"*.sh "$ROOT_DIR/scripts/rpc.py" 2>/dev/null || true
 
-# Launcher starts daemon + headless Widevine worker (and GTK4 UI once Phase 4 is built)
+# Launcher defaults to official browser controls; native UI remains optional.
 cat > "$HOME/.local/bin/apple-music-linux" <<EOF
 #!/usr/bin/env bash
 export AMFL_ROOT="$ROOT_DIR"
 if ! pgrep -f "apple-music-daemon" >/dev/null 2>&1; then
-    "$HOME/.local/bin/apple-music-daemon" --spawn-worker >/tmp/amfl-daemon.log 2>&1 &
+    "$HOME/.local/bin/apple-music-daemon" --backend=browser >/tmp/amfl-daemon.log 2>&1 &
     sleep 1
 fi
 if [ -x "$HOME/.local/bin/apple-music-ui" ]; then

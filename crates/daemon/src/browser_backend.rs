@@ -5,6 +5,8 @@ use am_core::ipc::LiveTrackState;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use zbus::{Connection, Proxy, fdo::{DBusProxy, PropertiesProxy},
     names::{BusName, InterfaceName}, zvariant::{OwnedValue, OwnedObjectPath}};
 
@@ -99,6 +101,12 @@ fn plan_action(method: &str, params: &Value, flags: &ControlCapabilities,
     Ok(action)
 }
 
+pub(crate) type BrowserFuture<'a> = Pin<Box<dyn Future<Output=Result<Value>> + Send + 'a>>;
+pub(crate) trait BrowserControl: Send + Sync {
+    fn status(&self) -> BrowserFuture<'_>;
+    fn command<'a>(&'a self, method: &'a str, params: Value) -> BrowserFuture<'a>;
+}
+
 pub(crate) struct BrowserPlayer {
     conn: Connection,
     name: String,
@@ -158,7 +166,9 @@ impl BrowserPlayer {
             status: match text("PlaybackStatus").as_str() {
                 "Playing" => "Playing", "Paused" => "Paused", _ => "Stopped"
             }.into(),
-            volume, shuffle: flag("Shuffle"), repeat: text("LoopStatus"), bitrate: 0,
+            volume, shuffle: flag("Shuffle"), repeat: match text("LoopStatus").as_str() {
+                "Track" => "one", "Playlist" => "all", _ => "none"
+            }.into(), bitrate: 0,
         };
         let flags = ControlCapabilities {
             control: flag("CanControl"), play: flag("CanPlay"), pause: flag("CanPause"),
@@ -188,6 +198,15 @@ impl BrowserPlayer {
             Action::Position(id, micros) => { let _: () = proxy.call("SetPosition", &(id, micros)).await?; }
         }
         Ok(json!({"ok":true,"backend":"official_browser","source_confirmed":evidence==SourceEvidence::ApplePage}))
+    }
+}
+
+impl BrowserControl for BrowserPlayer {
+    fn status(&self) -> BrowserFuture<'_> {
+        Box::pin(BrowserPlayer::status(self))
+    }
+    fn command<'a>(&'a self, method: &'a str, params: Value) -> BrowserFuture<'a> {
+        Box::pin(BrowserPlayer::command(self, method, params))
     }
 }
 

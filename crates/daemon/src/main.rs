@@ -24,11 +24,22 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use backend::BackendStatus;
+use browser_backend::{BrowserControl, BrowserPlayer};
 use instance::{InstanceLock, SocketLease};
 use worker_connection::WorkerConnection;
 use zbus::{dbus_interface, zvariant::Value as ZValue, ConnectionBuilder, SignalContext};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendMode { Browser, Provider }
+impl BackendMode {
+    fn label(self) -> &'static str {
+        match self { Self::Browser => "official_browser", Self::Provider => "musickit" }
+    }
+}
+
 struct DaemonState {
+    mode: BackendMode,
+    browser: Mutex<Option<Arc<dyn BrowserControl>>>,
     track: RwLock<LiveTrackState>,
     authorized: RwLock<bool>,
     storefront: RwLock<String>,
@@ -48,19 +59,21 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn new() -> Arc<Self> {
+    fn new(mode: BackendMode) -> Arc<Self> {
         let config = AppConfig::load();
         let mut themes = ThemeManager::default();
         themes.load_spicetify_dir(&AppConfig::themes_dir());
         themes.select_by_name(&config.active_theme);
         themes.select_font(&config.active_font);
         let history_db = PlayHistoryDb::open().ok();
-        Self::from_parts(config, themes, history_db)
+        Self::from_parts(config, themes, history_db, mode)
     }
 
-    fn from_parts(config: AppConfig, themes: ThemeManager, history_db: Option<PlayHistoryDb>) -> Arc<Self> {
+    fn from_parts(config: AppConfig, themes: ThemeManager, history_db: Option<PlayHistoryDb>, mode: BackendMode) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(128);
         Arc::new(Self {
+            mode,
+            browser: Mutex::new(None),
             track: RwLock::new(LiveTrackState::default()),
             authorized: RwLock::new(false),
             storefront: RwLock::new(String::new()),
@@ -81,6 +94,18 @@ impl DaemonState {
     }
 
     async fn call_worker(&self, method: &str, params: Value) -> Result<Value> {
+        if self.mode == BackendMode::Browser {
+            if method == "auth.status" {
+                return Ok(json!({"authorized":null,"status":"browser_managed"}));
+            }
+            if !method.starts_with("playback.") {
+                return Err(anyhow!("This feature requires an authorized MusicKit developer integration. Use the official web player for login, catalog and library."));
+            }
+            let browser = self.browser.lock().await;
+            let selected = browser.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
+            return tokio::time::timeout(std::time::Duration::from_secs(4),
+                selected.command(method, params)).await.map_err(|_| anyhow!("Browser media control timed out"))?;
+        }
         if method.starts_with("playback.") || method.starts_with("api.") || method.starts_with("auth.") {
             let backend = self.backend.read().map(|b| b.clone()).unwrap_or_default();
             if let Some(reason) = backend.unavailable_reason() {
@@ -92,6 +117,51 @@ impl DaemonState {
             Some(w) => w.call(method, params).await,
             None => Err(anyhow!("Headless Widevine audio worker is not connected")),
         }
+    }
+
+    async fn browser_status(&self) -> Value {
+        let browser = self.browser.lock().await;
+        let Some(player) = browser.as_ref() else {
+            return json!({"selected":null,"backend":"official_browser","authorization":"browser_managed"});
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(4), player.status()).await {
+            Ok(Ok(snapshot)) => {
+                let other = snapshot.get("source_other").and_then(Value::as_bool).unwrap_or(false);
+                if let Ok(mut backend) = self.backend.write() {
+                    *backend = if other { BackendStatus::Failed("Selected browser reports a different media page".into()) }
+                        else { BackendStatus::Ready };
+                }
+                if !other {
+                    if let Some(track) = snapshot.get("track").cloned().and_then(|v| serde_json::from_value::<LiveTrackState>(v).ok()) {
+                        if let Ok(mut old) = self.track.write() { *old = track.clone(); }
+                        self.broadcast_event("event.track_state", json!(track));
+                    }
+                } else {
+                    self.reset_browser_track();
+                }
+                snapshot
+            }
+            result => {
+                let reason = match result { Ok(Err(e)) => e.to_string(), _ => "Browser status timed out".into() };
+                if let Ok(mut backend) = self.backend.write() { *backend = BackendStatus::Failed(reason.clone()); }
+                self.reset_browser_track();
+                json!({"backend":"official_browser","error":reason,"authorization":"browser_managed"})
+            }
+        }
+    }
+
+    fn reset_browser_track(&self) {
+        if let Ok(mut track) = self.track.write() {
+            *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
+        }
+        self.clear_live_snapshots();
+    }
+
+    async fn clear_browser(&self) {
+        let mut browser = self.browser.lock().await;
+        *browser = None;
+        if let Ok(mut backend) = self.backend.write() { *backend = BackendStatus::Disconnected; }
+        self.reset_browser_track();
     }
 
     async fn notify_worker(&self, method: &str, params: Value) {
@@ -436,6 +506,7 @@ async fn emit_mpris_changes(state: &Arc<DaemonState>) {
 }
 
 async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
+    if state.mode != BackendMode::Provider { return; }
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let worker_conn = Arc::new(WorkerConnection::new(tx));
@@ -704,7 +775,34 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
 
         let id = req.id.clone().unwrap_or(Value::Null);
         let response = match req.method.as_str() {
+            "browser.list" if state.mode == BackendMode::Browser => {
+                match tokio::time::timeout(std::time::Duration::from_secs(4), browser_backend::list_browsers()).await {
+                    Ok(Ok(names)) => RpcResponse::ok(id, json!({"browsers":names})),
+                    Ok(Err(e)) => RpcResponse::err(id,-32000,e.to_string()),
+                    Err(_) => RpcResponse::err(id,-32000,"Browser discovery timed out"),
+                }
+            }
+            "browser.select" if state.mode == BackendMode::Browser => {
+                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+                let confirmed = req.params.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
+                match tokio::time::timeout(std::time::Duration::from_secs(4), BrowserPlayer::select(name, confirmed)).await {
+                    Ok(Ok(player)) => {
+                        *state.browser.lock().await = Some(Arc::new(player));
+                        RpcResponse::ok(id,state.browser_status().await)
+                    }
+                    Ok(Err(e)) => RpcResponse::err(id,-32000,e.to_string()),
+                    Err(_) => RpcResponse::err(id,-32000,"Browser selection timed out"),
+                }
+            }
+            "browser.status" if state.mode == BackendMode::Browser => {
+                RpcResponse::ok(id,state.browser_status().await)
+            }
+            "browser.clear" if state.mode == BackendMode::Browser => {
+                state.clear_browser().await;
+                RpcResponse::ok(id,json!({"selected":null}))
+            }
             "daemon.status" => {
+                let browser = if state.mode == BackendMode::Browser { state.browser_status().await } else { Value::Null };
                 let track = state.track.read().map(|t| t.clone()).unwrap_or_default();
                 let authorized = state.authorized.read().map(|a| *a).unwrap_or(false);
                 let storefront = state.storefront.read().map(|s| s.clone()).unwrap_or_default();
@@ -724,6 +822,8 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
                     id,
                     json!({
                         "worker_connected": worker_connected,
+                        "backend_mode": state.mode.label(),
+                        "browser": browser,
                         "backend_status": backend.label(),
                         "backend_error": backend.error(),
                         "authorized": authorized,
@@ -1042,23 +1142,37 @@ fn find_worker_paths() -> Option<(PathBuf, PathBuf)> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let spawn_worker = std::env::args().any(|a| a == "--spawn-worker")
+    let args: Vec<String> = std::env::args().collect();
+    let explicit = args.iter().find_map(|a| a.strip_prefix("--backend="));
+    let legacy_worker = args.iter().any(|a| a == "--spawn-worker")
         || std::env::var("AMFL_SPAWN_WORKER").ok().as_deref() == Some("1");
+    let mode = match explicit {
+        Some("browser") => BackendMode::Browser,
+        Some("musickit") => BackendMode::Provider,
+        Some(_) => return Err(anyhow!("Use --backend=browser or --backend=musickit")),
+        None if legacy_worker => BackendMode::Provider,
+        None => BackendMode::Browser,
+    };
+    let spawn_worker = mode == BackendMode::Provider;
 
     let rdir = runtime_dir();
     let _instance = InstanceLock::acquire(&rdir)?;
     let worker_sock = worker_socket_path();
     let daemon_sock = daemon_socket_path();
-    let (worker_listener, _worker_lease) = SocketLease::bind(&worker_sock)?;
+    let (worker_listener, _worker_lease) = if mode == BackendMode::Provider {
+        let (listener, lease) = SocketLease::bind(&worker_sock)?;
+        (Some(UnixListener::from_std(listener)?), Some(lease))
+    } else { (None,None) };
     let (daemon_listener, _daemon_lease) = SocketLease::bind(&daemon_sock)?;
-    let worker_listener = UnixListener::from_std(worker_listener)?;
     let daemon_listener = UnixListener::from_std(daemon_listener)?;
 
-    let state = DaemonState::new();
+    let state = DaemonState::new(mode);
     let mut shutdown = state.shutdown.subscribe();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    // Register the SINGLE authoritative MPRIS2 service on session D-Bus
+    // Browser mode already has a browser-owned MPRIS player. Do not
+    // register a second media player with stale or duplicate controls.
+    if mode == BackendMode::Provider {
     if let Ok(builder) = ConnectionBuilder::session() {
         if let Ok(builder) = builder.name("org.mpris.MediaPlayer2.apple_music_linux") {
             if let Ok(builder) = builder.serve_at(
@@ -1088,9 +1202,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Worker socket accept loop
+    }
+    // Worker socket accept loop (not allocated in official browser mode).
     let w_state = state.clone();
-    let worker_accept = tokio::spawn(async move {
+    let worker_accept = worker_listener.map(|worker_listener| tokio::spawn(async move {
         loop {
             match worker_listener.accept().await {
                 Ok((stream, _)) => {
@@ -1099,7 +1214,7 @@ async fn main() -> Result<()> {
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             }
         }
-    });
+    }));
 
     // Client socket accept loop
     let c_state = state.clone();
@@ -1130,11 +1245,11 @@ async fn main() -> Result<()> {
         None
     };
 
-    eprintln!(
-        "[apple-music-daemon] Ready.\n  worker.sock: {}\n  daemon.sock: {}\n  MPRIS2:      org.mpris.MediaPlayer2.apple_music_linux",
-        worker_sock.display(),
-        daemon_sock.display()
-    );
+    eprintln!("[apple-music-daemon] RPC ready; backend={}.\n  daemon.sock: {}",
+        mode.label(), daemon_sock.display());
+    if mode == BackendMode::Browser {
+        eprintln!("Open Apple Music in your browser and explicitly select its MPRIS player.");
+    }
 
     tokio::select! {
         result = tokio::signal::ctrl_c() => result?,
@@ -1142,9 +1257,11 @@ async fn main() -> Result<()> {
         _ = shutdown.wait_for(|requested| *requested) => {},
     }
 
-    worker_accept.abort();
+    if let Some(worker_accept) = worker_accept {
+        worker_accept.abort();
+        let _ = worker_accept.await;
+    }
     client_accept.abort();
-    let _ = worker_accept.await;
     let _ = client_accept.await;
 
     let worker = state.worker.lock().await.clone();
@@ -1177,7 +1294,7 @@ mod stream_tests {
     fn state() -> Arc<DaemonState> {
         // Real stream handlers with no filesystem config, D-Bus, account,
         // playback, history database or network dependencies.
-        DaemonState::from_parts(AppConfig::default(), ThemeManager::default(), None)
+        DaemonState::from_parts(AppConfig::default(), ThemeManager::default(), None, BackendMode::Provider)
     }
 
     struct Peer {
@@ -1312,6 +1429,61 @@ mod stream_tests {
         assert_eq!(peer.method("event.raise_ui").await["method"], "event.raise_ui");
         drop(peer);
         tokio::time::timeout(Duration::from_secs(2), handler).await.unwrap().unwrap();
+    }
+
+    struct MockBrowser {
+        actions: std::sync::Mutex<Vec<String>>,
+    }
+    impl BrowserControl for MockBrowser {
+        fn status(&self) -> browser_backend::BrowserFuture<'_> {
+            Box::pin(async {
+                Ok(json!({"backend":"official_browser","selected":"org.mpris.MediaPlayer2.firefox.test",
+                    "source_confirmed":true,"source_other":false,"authorization":"browser_managed",
+                    "track":LiveTrackState { title:"Synthetic fixture".into(),status:"Paused".into(),..Default::default() }}))
+            })
+        }
+        fn command<'a>(&'a self, method: &'a str, _params: Value) -> browser_backend::BrowserFuture<'a> {
+            Box::pin(async move {
+                self.actions.lock().unwrap().push(method.to_owned());
+                Ok(json!({"ok":true,"backend":"official_browser","source_confirmed":true}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_mode_routes_only_supported_controls_and_never_admits_worker() {
+        let state = DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let (daemon, client) = UnixStream::pair().unwrap();
+        let client_handler = tokio::spawn(handle_client_stream(daemon,state.clone()));
+        let mut client = Peer::new(client);
+        client.send(json!({"jsonrpc":"2.0","id":1,"method":"daemon.status"})).await;
+        let status=client.response(1).await;
+        assert_eq!(status["result"]["backend_mode"],"official_browser");
+        assert_eq!(status["result"]["worker_connected"],false);
+        client.send(json!({"jsonrpc":"2.0","id":2,"method":"playback.play"})).await;
+        assert!(client.response(2).await.get("error").is_some());
+        let mock=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        *state.browser.lock().await = Some(mock.clone());
+        client.send(json!({"jsonrpc":"2.0","id":3,"method":"daemon.status"})).await;
+        let status=client.response(3).await;
+        assert_eq!(status["result"]["backend_status"],"ready");
+        assert_eq!(status["result"]["track"]["title"],"Synthetic fixture");
+        client.send(json!({"jsonrpc":"2.0","id":4,"method":"playback.toggle"})).await;
+        assert_eq!(client.response(4).await["result"]["backend"],"official_browser");
+        client.send(json!({"jsonrpc":"2.0","id":5,"method":"api.library"})).await;
+        assert!(client.response(5).await.get("error").is_some());
+        assert_eq!(*mock.actions.lock().unwrap(),vec!["playback.toggle"]);
+        let (rogue, peer) = UnixStream::pair().unwrap();
+        handle_worker_stream(rogue,state.clone()).await;
+        drop(peer);
+        assert!(!state.is_worker_connected().await);
+        client.send(json!({"jsonrpc":"2.0","id":6,"method":"browser.clear"})).await;
+        assert_eq!(client.response(6).await["result"]["selected"],Value::Null);
+        client.send(json!({"jsonrpc":"2.0","id":7,"method":"playback.play"})).await;
+        assert!(client.response(7).await.get("error").is_some());
+        assert_eq!(*mock.actions.lock().unwrap(),vec!["playback.toggle"]);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2),client_handler).await.unwrap().unwrap();
     }
 
 }

@@ -35,7 +35,9 @@ fn print_usage() {
 USAGE:
   amctl play | pause | toggle | stop | next | prev
   amctl vol <0..100 | +10 | -10>
-  amctl login | logout
+  amctl browser open | list | status | clear
+  amctl browser select <exact-player-name> --confirm
+  amctl login | logout  (optional authorized MusicKit mode only)
   amctl search "<query>" [--play]
   amctl eq list | eq preset "<name>" | eq set <band 0-9> <gain_db>
   amctl theme list | theme set "<name>"
@@ -55,13 +57,34 @@ fn main() -> Result<()> {
     }
 
     match args[0].as_str() {
+        "browser" => {
+            match args.get(1).map(String::as_str) {
+                Some("open") => {
+                    let status = std::process::Command::new("xdg-open")
+                        .arg("https://music.apple.com/").status()?;
+                    if !status.success() { return Err(anyhow!("Unable to open the official Apple Music site")); }
+                    println!("Open or sign in to Apple Music in your browser, then run amctl browser list.");
+                }
+                Some("list") => println!("{}", serde_json::to_string_pretty(&rpc("browser.list",json!({}))?)?),
+                Some("select") => {
+                    let name = args.get(2).ok_or_else(|| anyhow!("Provide an exact browser name from amctl browser list"))?;
+                    if !args.iter().any(|a| a == "--confirm") {
+                        return Err(anyhow!("Confirm Apple Music is the browser's active media player, then use --confirm"));
+                    }
+                    println!("{}",serde_json::to_string_pretty(&rpc("browser.select",json!({"name":name,"confirmed":true}))?)?);
+                }
+                Some("status") => println!("{}",serde_json::to_string_pretty(&rpc("browser.status",json!({}))?)?),
+                Some("clear") => println!("{}",serde_json::to_string_pretty(&rpc("browser.clear",json!({}))?)?),
+                _ => return Err(anyhow!("Use browser open, list, select, status or clear")),
+            }
+        }
         "play" => {
             rpc("playback.play", json!({}))?;
-            println!("Playing");
+            println!("Play requested");
         }
         "pause" => {
             rpc("playback.pause", json!({}))?;
-            println!("Paused");
+            println!("Pause requested");
         }
         "toggle" => {
             let r = rpc("playback.toggle", json!({}))?;
@@ -69,15 +92,15 @@ fn main() -> Result<()> {
         }
         "stop" => {
             rpc("playback.stop", json!({}))?;
-            println!("Stopped");
+            println!("Stop requested");
         }
         "next" => {
             rpc("playback.next", json!({}))?;
-            println!("Skipped to next track");
+            println!("Next track requested");
         }
         "prev" | "previous" => {
             rpc("playback.previous", json!({}))?;
-            println!("Skipped to previous track");
+            println!("Previous track requested");
         }
         "login" => {
             let r = rpc("auth.login", json!({}))?;
@@ -193,10 +216,18 @@ fn main() -> Result<()> {
                 let status = r.pointer("/track/status").and_then(|v| v.as_str()).unwrap_or("Stopped");
                 let theme = r.pointer("/active_theme/name").and_then(|v| v.as_str()).unwrap_or("");
                 let rss = r.get("daemon_rss_mb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let backend = r.get("backend_mode").and_then(Value::as_str).unwrap_or("unknown");
+                let readiness = r.get("backend_status").and_then(Value::as_str).unwrap_or("unknown");
+                println!("Backend: {backend} ({readiness})");
+                if let Some(err) = r.get("backend_error").and_then(Value::as_str) { println!("Backend error: {err}"); }
+                if let Some(browser) = r.pointer("/browser/selected").and_then(Value::as_str) {
+                    println!("Browser: {browser}");
+                    println!("Apple Music page verified: {}",r.pointer("/browser/source_confirmed").and_then(Value::as_bool).unwrap_or(false));
+                }
                 println!("Status:  {status}");
                 println!("Track:   {title}{}", if artist.is_empty() { String::new() } else { format!(" — {artist}") });
                 println!("Theme:   {theme}");
-                println!("Daemon:  {rss:.1} MB RSS");
+                println!("Daemon:  {rss:.1} MB RSS (not total application PSS)");
             }
         }
         "waybar" => {
