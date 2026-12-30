@@ -25,9 +25,9 @@ app.commandLine.appendSwitch('disable-breakpad');
 
 const CONFIG_DIR = path.join(os.homedir(), '.config', 'apple-music-for-linux');
 const AUTH_PATH = path.join(CONFIG_DIR, 'auth.json');
-const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR
+const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR && process.env.XDG_RUNTIME_DIR.trim()
   ? path.join(process.env.XDG_RUNTIME_DIR, 'apple-music-for-linux')
-  : '/tmp/apple-music-for-linux';
+  : '/tmp/apple-music-for-linux-' + process.getuid();
 const WORKER_SOCK = process.env.AMFL_WORKER_SOCK || path.join(RUNTIME_DIR, 'worker.sock');
 
 let workerWindow = null;

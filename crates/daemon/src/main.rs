@@ -2,6 +2,8 @@ mod discord_rpc;
 mod history;
 mod scrobbler;
 mod worker_connection;
+mod instance;
+mod backend;
 
 use am_core::config::AppConfig;
 use am_core::dsp::{builtin_dsp_presets, DspConfig, EQ_FREQUENCIES};
@@ -14,12 +16,13 @@ use std::collections::HashMap;
 use discord_rpc::DiscordRpc;
 use history::PlayHistoryDb;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use backend::BackendStatus;
+use instance::{InstanceLock, SocketLease};
 use worker_connection::WorkerConnection;
 use zbus::{dbus_interface, zvariant::Value as ZValue, ConnectionBuilder, SignalContext};
 
@@ -31,6 +34,8 @@ struct DaemonState {
     config: RwLock<AppConfig>,
     themes: RwLock<ThemeManager>,
     worker: Mutex<Option<Arc<WorkerConnection>>>,
+    backend: RwLock<BackendStatus>,
+    shutdown: watch::Sender<bool>,
     events_tx: broadcast::Sender<String>,
     dbus_conn: Mutex<Option<zbus::Connection>>,
     discord: Mutex<DiscordRpc>,
@@ -56,6 +61,8 @@ impl DaemonState {
             config: RwLock::new(config),
             themes: RwLock::new(themes),
             worker: Mutex::new(None),
+            backend: RwLock::new(BackendStatus::Disconnected),
+            shutdown: watch::channel(false).0,
             events_tx,
             dbus_conn: Mutex::new(None),
             discord: Mutex::new(DiscordRpc::new()),
@@ -65,6 +72,12 @@ impl DaemonState {
     }
 
     async fn call_worker(&self, method: &str, params: Value) -> Result<Value> {
+        if method.starts_with("playback.") || method.starts_with("api.") || method.starts_with("auth.") {
+            let backend = self.backend.read().map(|b| b.clone()).unwrap_or_default();
+            if let Some(reason) = backend.unavailable_reason() {
+                return Err(anyhow!("{reason}"));
+            }
+        }
         let worker = self.worker.lock().await.clone();
         match worker {
             Some(w) => w.call(method, params).await,
@@ -101,11 +114,7 @@ impl MediaPlayer2 {
     }
 
     fn quit(&self) {
-        let st = self.state.clone();
-        tokio::spawn(async move {
-            st.notify_worker("worker.shutdown", json!({})).await;
-            std::process::exit(0);
-        });
+        self.state.shutdown.send_replace(true);
     }
 
     #[dbus_interface(property)]
@@ -419,6 +428,8 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
             return;
         }
         *slot = Some(worker_conn.clone());
+        if let Ok(mut backend) = state.backend.write() { *backend = BackendStatus::Initializing; }
+        if let Ok(mut authorized) = state.authorized.write() { *authorized = false; }
         state.broadcast_event("event.worker_status", json!({ "connected": true }));
     }
 
@@ -471,7 +482,27 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
             let params = val.get("params").cloned().unwrap_or(Value::Null);
             match method {
+                "event.backend_state" => {
+                    let next = match params.get("state").and_then(|v| v.as_str()) {
+                        Some("initializing") => Some(BackendStatus::Initializing),
+                        Some("failed") => Some(BackendStatus::Failed(
+                            params.get("reason").and_then(|v| v.as_str())
+                                .unwrap_or("Playback backend failed").chars().take(300).collect()
+                        )),
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        if let Ok(mut backend) = state.backend.write() { *backend = next; }
+                        if let Ok(mut authorized) = state.authorized.write() { *authorized = false; }
+                        if let Ok(mut track) = state.track.write() {
+                            *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
+                        }
+                        emit_mpris_changes(&state).await;
+                        state.broadcast_event("event.backend_state", params);
+                    }
+                }
                 "event.ready" => {
+                    if let Ok(mut backend) = state.backend.write() { *backend = BackendStatus::Ready; }
                     if let Some(wv) = params.get("widevine_version").and_then(|v| v.as_str()) {
                         if let Ok(mut w) = state.widevine_version.write() {
                             *w = wv.to_string();
@@ -570,6 +601,11 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         let mut slot = state.worker.lock().await;
         if slot.as_ref().map(|w| Arc::ptr_eq(w, &worker_conn)).unwrap_or(false) {
             *slot = None;
+            if let Ok(mut backend) = state.backend.write() { *backend = BackendStatus::Disconnected; }
+            if let Ok(mut authorized) = state.authorized.write() { *authorized = false; }
+            if let Ok(mut track) = state.track.write() {
+                *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
+            }
             // Publish under the same slot lock so a newer connection's
             // "connected" signal cannot be preceded by a stale disconnect.
             state.broadcast_event("event.worker_status", json!({ "connected": false }));
@@ -619,6 +655,7 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
                 let storefront = state.storefront.read().map(|s| s.clone()).unwrap_or_default();
                 let widevine = state.widevine_version.read().map(|w| w.clone()).unwrap_or_default();
                 let worker_connected = state.is_worker_connected().await;
+                let backend = state.backend.read().map(|b| b.clone()).unwrap_or_default();
                 let (active_theme, active_font) = state
                     .themes
                     .read()
@@ -632,6 +669,8 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
                     id,
                     json!({
                         "worker_connected": worker_connected,
+                        "backend_status": backend.label(),
+                        "backend_error": backend.error(),
                         "authorized": authorized,
                         "storefront": storefront,
                         "widevine_version": widevine,
@@ -920,31 +959,23 @@ fn find_worker_paths() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-fn bind_unix_socket(path: &PathBuf) -> Result<UnixListener> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    let listener = UnixListener::bind(path)?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(listener)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let spawn_worker = std::env::args().any(|a| a == "--spawn-worker")
         || std::env::var("AMFL_SPAWN_WORKER").ok().as_deref() == Some("1");
 
     let rdir = runtime_dir();
-    std::fs::create_dir_all(&rdir)?;
-    let _ = std::fs::set_permissions(&rdir, std::fs::Permissions::from_mode(0o700));
-
+    let _instance = InstanceLock::acquire(&rdir)?;
     let worker_sock = worker_socket_path();
     let daemon_sock = daemon_socket_path();
-
-    let worker_listener = bind_unix_socket(&worker_sock)?;
-    let daemon_listener = bind_unix_socket(&daemon_sock)?;
+    let (worker_listener, _worker_lease) = SocketLease::bind(&worker_sock)?;
+    let (daemon_listener, _daemon_lease) = SocketLease::bind(&daemon_sock)?;
+    let worker_listener = UnixListener::from_std(worker_listener)?;
+    let daemon_listener = UnixListener::from_std(daemon_listener)?;
 
     let state = DaemonState::new();
+    let mut shutdown = state.shutdown.subscribe();
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     // Register the SINGLE authoritative MPRIS2 service on session D-Bus
     if let Ok(builder) = ConnectionBuilder::session() {
@@ -978,7 +1009,7 @@ async fn main() -> Result<()> {
 
     // Worker socket accept loop
     let w_state = state.clone();
-    tokio::spawn(async move {
+    let worker_accept = tokio::spawn(async move {
         loop {
             match worker_listener.accept().await {
                 Ok((stream, _)) => {
@@ -991,7 +1022,7 @@ async fn main() -> Result<()> {
 
     // Client socket accept loop
     let c_state = state.clone();
-    tokio::spawn(async move {
+    let client_accept = tokio::spawn(async move {
         loop {
             match daemon_listener.accept().await {
                 Ok((stream, _)) => {
@@ -1024,13 +1055,33 @@ async fn main() -> Result<()> {
         daemon_sock.display()
     );
 
-    tokio::signal::ctrl_c().await?;
-
-    state.notify_worker("worker.shutdown", json!({})).await;
-    if let Some(ref mut child) = worker_child {
-        let _ = child.kill().await;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = sigterm.recv() => {},
+        _ = shutdown.wait_for(|requested| *requested) => {},
     }
-    let _ = std::fs::remove_file(&worker_sock);
-    let _ = std::fs::remove_file(&daemon_sock);
+
+    worker_accept.abort();
+    client_accept.abort();
+    let _ = worker_accept.await;
+    let _ = client_accept.await;
+
+    let worker = state.worker.lock().await.clone();
+    if let Some(ref conn) = worker {
+        conn.notify("worker.shutdown", json!({}));
+    }
+    if let Some(ref mut child) = worker_child {
+        // Give an owned worker a bounded grace period, then terminate/reap.
+        if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    } else if let Some(ref conn) = worker {
+        let mut closed = conn.subscribe_closed();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), closed.wait_for(|value| *value)).await;
+    }
+    if let Some(conn) = worker { conn.close(); }
+    // Owned socket leases clean up only matching inodes; the instance lock
+    // remains held until both leases have been dropped.
     Ok(())
 }

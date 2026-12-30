@@ -5,8 +5,9 @@ import os
 import socket
 import sys
 
-xdg = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-sock_path = os.path.join(xdg, "apple-music-for-linux", "daemon.sock")
+xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+runtime = os.path.join(xdg, "apple-music-for-linux") if xdg.strip() else f"/tmp/apple-music-for-linux-{os.getuid()}"
+sock_path = os.path.join(runtime, "daemon.sock")
 
 if len(sys.argv) < 2:
     print("Usage: rpc.py <method> [json_params]")

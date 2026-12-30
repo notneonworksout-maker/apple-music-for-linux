@@ -1,16 +1,21 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
 
-/// Returns the per-user runtime directory for Unix sockets:
-/// `$XDG_RUNTIME_DIR/apple-music-for-linux` (fallback `/tmp/apple-music-for-linux`).
+/// Returns the per-user runtime directory for Unix sockets. The fallback
+/// also includes a user ID, so different Linux sessions cannot collide.
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("apple-music-for-linux");
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    if let Some(ref value) = xdg {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value).join("apple-music-for-linux");
         }
     }
-    PathBuf::from("/tmp/apple-music-for-linux")
+    let uid = std::fs::metadata("/proc/self")
+        .expect("Linux process identity unavailable")
+        .uid();
+    PathBuf::from(format!("/tmp/apple-music-for-linux-{uid}"))
 }
 
 /// Unix socket used by `apple-music-daemon` <-> headless Widevine `shell/worker.js`.
