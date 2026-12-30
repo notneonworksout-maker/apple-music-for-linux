@@ -1,6 +1,7 @@
 mod discord_rpc;
 mod history;
 mod scrobbler;
+mod worker_connection;
 
 use am_core::config::AppConfig;
 use am_core::dsp::{builtin_dsp_presets, DspConfig, EQ_FREQUENCIES};
@@ -9,70 +10,18 @@ use am_core::ipc::{
 };
 use am_theming::ThemeManager;
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use discord_rpc::DiscordRpc;
 use history::PlayHistoryDb;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
+use worker_connection::WorkerConnection;
 use zbus::{dbus_interface, zvariant::Value as ZValue, ConnectionBuilder, SignalContext};
-
-struct WorkerConnection {
-    tx: mpsc::UnboundedSender<String>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<RpcResponse>>>,
-    next_id: AtomicU64,
-}
-
-impl WorkerConnection {
-    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
-        Self {
-            tx,
-            pending: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
-        }
-    }
-
-    async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = RpcRequest::request(id, method, params);
-        let line = serde_json::to_string(&req)?;
-
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, resp_tx);
-
-        if self.tx.send(line).is_err() {
-            self.pending.lock().await.remove(&id);
-            return Err(anyhow!("Headless audio worker disconnected"));
-        }
-
-        match tokio::time::timeout(std::time::Duration::from_secs(20), resp_rx).await {
-            Ok(Ok(resp)) => {
-                if let Some(err) = resp.error {
-                    Err(anyhow!("Worker RPC error ({}): {}", err.code, err.message))
-                } else {
-                    Ok(resp.result.unwrap_or(Value::Null))
-                }
-            }
-            Ok(Err(_)) => Err(anyhow!("Worker closed before responding")),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(anyhow!("Worker RPC timeout for method '{method}'"))
-            }
-        }
-    }
-
-    fn notify(&self, method: &str, params: Value) {
-        let req = RpcRequest::notification(method, params);
-        if let Ok(line) = serde_json::to_string(&req) {
-            let _ = self.tx.send(line);
-        }
-    }
-}
 
 struct DaemonState {
     track: RwLock<LiveTrackState>,
@@ -464,22 +413,41 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
 
     {
         let mut slot = state.worker.lock().await;
+        // One authoritative worker. A reconnect racing an old socket EOF
+        // retries instead of allowing two readers to mutate shared state.
+        if slot.is_some() {
+            return;
+        }
         *slot = Some(worker_conn.clone());
+        state.broadcast_event("event.worker_status", json!({ "connected": true }));
     }
-    state.broadcast_event("event.worker_status", json!({ "connected": true }));
 
+    let mut closed = worker_conn.subscribe_closed();
+    let writer_conn = worker_conn.clone();
     let writer = tokio::spawn(async move {
         while let Some(mut line) = rx.recv().await {
             line.push('\n');
-            if write_half.write_all(line.as_bytes()).await.is_err() {
+            if write_half.write_all(line.as_bytes()).await.is_err() ||
+                write_half.flush().await.is_err() {
+                writer_conn.close();
                 break;
             }
-            let _ = write_half.flush().await;
         }
     });
 
     let mut lines = BufReader::new(read_half).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        if *closed.borrow() {
+            break;
+        }
+        let line = tokio::select! {
+            biased;
+            _ = closed.changed() => break,
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => line,
+                _ => break,
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -493,9 +461,7 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         if val.get("method").is_none() && val.get("id").is_some() {
             if let Ok(resp) = serde_json::from_value::<RpcResponse>(val) {
                 if let Some(id_num) = resp.id.as_u64() {
-                    if let Some(waiter) = worker_conn.pending.lock().await.remove(&id_num) {
-                        let _ = waiter.send(resp);
-                    }
+                    worker_conn.complete(id_num, resp);
                 }
             }
             continue;
@@ -598,14 +564,17 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         }
     }
 
+    worker_conn.close();
     writer.abort();
     {
         let mut slot = state.worker.lock().await;
         if slot.as_ref().map(|w| Arc::ptr_eq(w, &worker_conn)).unwrap_or(false) {
             *slot = None;
+            // Publish under the same slot lock so a newer connection's
+            // "connected" signal cannot be preceded by a stale disconnect.
+            state.broadcast_event("event.worker_status", json!({ "connected": false }));
         }
     }
-    state.broadcast_event("event.worker_status", json!({ "connected": false }));
 }
 
 async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
