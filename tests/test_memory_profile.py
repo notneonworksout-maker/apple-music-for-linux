@@ -30,6 +30,22 @@ class TestProfile(unittest.TestCase):
         self.assertEqual([x["pid"] for x in result["processes"]], [10, 11, 12, 13, 14])
         self.assertEqual(result["pss_known_kib"], 2500)
         self.assertTrue(result["pss_complete"])
+    def test_selected_browser_tree_included_without_hiding_other_tabs(self):
+        ps = {10: proc(10,1,["apple-music-daemon"],pss=200),
+              20: proc(20,1,["/bin/firefox"],pss=1200),
+              21: proc(21,20,["/bin/firefox","--type=renderer"],pss=500),
+              22: proc(22,20,["/bin/firefox","--type=renderer"],pss=800),
+              30: proc(30,1,["/bin/chrome"],pss=4000)}
+        native = m.report(ps,root)
+        self.assertFalse(native["browser_subtree_included"])
+        self.assertEqual(native["native_pss_known_kib"],200)
+        result = m.report(ps,root,browser_pid=21)
+        self.assertEqual(result["browser_root_pid"],20)
+        self.assertEqual(result["browser_pss_known_kib"],2500)
+        self.assertEqual(result["pss_known_kib"],2700)
+        self.assertNotIn(30,[x["pid"] for x in result["processes"]])
+        self.assertIn("other tabs",result["scope_note"])
+
     def test_missing_pss_not_replaced_by_rss(self):
         ps = {10: proc(10, 1, ["apple-music-daemon"], pss=None),
               11: proc(11, 10, ["electron", "--type=renderer"], pss=300)}

@@ -179,10 +179,14 @@ impl BrowserPlayer {
 
     pub(crate) async fn status(&self) -> Result<Value> {
         let (track, flags, _, _, evidence) = self.snapshot().await?;
+        let dbus = DBusProxy::new(&self.conn).await?;
+        let owner_pid = dbus.get_connection_unix_process_id(BusName::try_from(self.owner.as_str())?).await.ok();
         Ok(json!({"backend":"official_browser", "selected":self.name,
+            "browser_owner_pid":owner_pid,
             "source_confirmed":evidence==SourceEvidence::ApplePage,
             "source_other":evidence==SourceEvidence::OtherPage,
             "can_control":flags.control && evidence!=SourceEvidence::OtherPage,
+            "capabilities":{"play":flags.play,"pause":flags.pause,"next":flags.next,"previous":flags.previous,"seek":flags.seek},
             "track":track,"authorization":"browser_managed"}))
     }
 

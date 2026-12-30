@@ -84,9 +84,35 @@ def root_role(process, project):
     return None
 
 
-def tree_roles(processes, project):
+BROWSER_BINARIES = {"chrome", "chromium", "chromium-browser", "google-chrome",
+                    "firefox", "firefox-bin", "firefox-esr", "zen", "zen-bin",
+                    "brave", "brave-browser", "vivaldi", "vivaldi-bin",
+                    "msedge", "microsoft-edge", "librewolf", "waterfox", "floorp"}
+
+
+def browser_root(processes, selected_pid):
+    if selected_pid is None:
+        return None
+    current = processes.get(selected_pid)
+    if not current or not current.argv or Path(current.argv[0]).name.lower() not in BROWSER_BINARIES:
+        return None
+    visited = set()
+    while current.pid not in visited:
+        visited.add(current.pid)
+        parent = processes.get(current.ppid)
+        if (not parent or parent.uid != current.uid or parent.start > current.start or
+                not parent.argv or Path(parent.argv[0]).name.lower() not in BROWSER_BINARIES):
+            return current.pid
+        current = parent
+    return None
+
+
+def tree_roles(processes, project, browser_pid=None):
     selected = {p.pid: role for p in processes.values()
                 if (role := root_role(p, project))}
+    root_pid = browser_root(processes,browser_pid)
+    if root_pid is not None:
+        selected[root_pid] = "browser/root"
     children = {}
     for p in processes.values():
         children.setdefault(p.ppid, []).append(p)
@@ -99,17 +125,22 @@ def tree_roles(processes, project):
                 continue
             kind = next((a.split("=", 1)[1] for a in p.argv
                          if a.startswith("--type=")), "")
-            selected[p.pid] = f"worker/{kind}" if kind in {
-                "renderer", "utility", "gpu-process", "zygote"} else "child"
+            parent_role = selected[parent]
+            if parent_role.startswith("browser/"):
+                selected[p.pid] = f"browser/{kind}" if kind in {
+                    "renderer", "utility", "gpu-process", "zygote"} else "browser/child"
+            else:
+                selected[p.pid] = f"worker/{kind}" if kind in {
+                    "renderer", "utility", "gpu-process", "zygote"} else "child"
             frontier.append(p.pid)
     return selected
 
 
-def with_pss(processes, project, proc):
+def with_pss(processes, project, proc, browser_pid=None):
     # Page-table walks for smaps_rollup are expensive: inspect only selected app
     # processes, never the rest of the user's desktop. Recheck PID identity.
     result = dict(processes)
-    for pid in tree_roles(processes, project):
+    for pid in tree_roles(processes, project, browser_pid):
         p = processes[pid]
         directory = proc / str(pid)
         try:
@@ -125,9 +156,9 @@ def with_pss(processes, project, proc):
     return result
 
 
-def report(processes, project, earlier=None, seconds=None, ticks_per_sec=None):
-    roles = tree_roles(processes, project)
-    old_roles = tree_roles(earlier, project) if earlier is not None else {}
+def report(processes, project, earlier=None, seconds=None, ticks_per_sec=None, browser_pid=None):
+    roles = tree_roles(processes, project, browser_pid)
+    old_roles = tree_roles(earlier, project, browser_pid) if earlier is not None else {}
     rows = []
     for pid, role in sorted(roles.items()):
         p = processes[pid]
@@ -142,7 +173,15 @@ def report(processes, project, earlier=None, seconds=None, ticks_per_sec=None):
     rss_known = [r["rss_kib"] for r in rows if r["rss_kib"] is not None]
     cpu_known = [r["cpu_percent"] for r in rows if r["cpu_percent"] is not None]
     cpu_complete = earlier is not None and set(roles) == set(old_roles) and len(cpu_known) == len(rows)
+    browser_rows = [row for row in rows if row["role"].startswith("browser/")]
+    native_rows = [row for row in rows if not row["role"].startswith("browser/")]
+    root_pid = browser_root(processes, browser_pid)
     return {"process_count": len(rows), "pss_known_kib": sum(pss_known),
+            "browser_pid_requested": browser_pid, "browser_root_pid": root_pid,
+            "browser_subtree_included": root_pid is not None,
+            "native_pss_known_kib": sum(r["pss_kib"] for r in native_rows if r["pss_kib"] is not None),
+            "browser_pss_known_kib": sum(r["pss_kib"] for r in browser_rows if r["pss_kib"] is not None),
+            "scope_note": "Selected full browser subtree; includes other tabs. Not marginal Apple Music PSS." if root_pid is not None else "Native application scope only; external browser not included.",
             "pss_complete": len(pss_known) == len(rows),
             "rss_known_kib": sum(rss_known), "rss_complete": len(rss_known) == len(rows),
             "cpu_percent_known": round(sum(cpu_known), 2) if earlier is not None else None,
@@ -158,6 +197,12 @@ def human(result):
         print(f'{row["pid"]:<8} {mb(row["pss_kib"]):>10} {mb(row["rss_kib"]):>10} '
               f'{str(cpu) if cpu is not None else "-":>10}  {row["role"]}')
     print(f'Processes: {result["process_count"]}')
+    print(result["scope_note"])
+    if result["browser_pid_requested"] is not None and not result["browser_subtree_included"]:
+        print("Requested browser PID not recognized or not present; total incomplete.")
+    if result["browser_subtree_included"]:
+        print(f'Native PSS: {mb(result["native_pss_known_kib"])} MiB known')
+        print(f'Full browser subtree PSS: {mb(result["browser_pss_known_kib"])} MiB known')
     print(f'PSS: {mb(result["pss_known_kib"])} MiB'
           + ("" if result["pss_complete"] else " known only (incomplete)"))
     print(f'RSS: {mb(result["rss_known_kib"])} MiB'
@@ -171,6 +216,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--interval", type=float, default=0, help="Optional CPU sample seconds")
+    parser.add_argument("--browser-pid", type=int, help="Explicitly selected browser owner PID from amctl browser status")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if not 0 <= args.interval <= 60:
@@ -184,10 +230,10 @@ def main():
         time.sleep(args.interval)
         second = snapshot(proc, uid)
         elapsed = time.monotonic() - t
-        result = report(with_pss(second, project, proc), project, first, elapsed,
-                        os.sysconf("SC_CLK_TCK"))
+        result = report(with_pss(second, project, proc, args.browser_pid), project, first, elapsed,
+                        os.sysconf("SC_CLK_TCK"), args.browser_pid)
     else:
-        result = report(with_pss(first, project, proc), project)
+        result = report(with_pss(first, project, proc, args.browser_pid), project, browser_pid=args.browser_pid)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
