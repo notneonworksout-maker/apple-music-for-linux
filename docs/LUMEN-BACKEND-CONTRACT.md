@@ -57,6 +57,7 @@ or busy command (it may have been accepted by the OS before a response was lost)
 | `backend_mode` | `official_browser` |
 | `phase` | `unselected`, `selecting`, `busy`, `stale`, `ready`, `unavailable` |
 | `selected_player` | Exact current MPRIS name or null |
+| `selection_id` | Opaque per-selection incarnation, null unless ready; not an authentication token |
 | `source` | `unknown`, `browser_selected_unverified`, `apple_page_reported`, `other_page` |
 | `authorization` | `browser_managed` |
 | `can_control` | True only for valid ready state |
@@ -78,6 +79,23 @@ and [Apple artwork URL examples](https://developer.apple.com/documentation/apple
 
 ## Transport methods
 
+The current native Lumen frontend must use the additive guarded RPC endpoint. The exact
+`selection_id` comes from the latest ready `lumen.status` response. It changes with selection,
+clear, lost owner and process restart. The daemon checks it while holding the same selection
+lock that admits the command; a stale UI cannot dispatch a command to a replacement session.
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"lumen.control","params":{"selection_id":"<observed current ID>","method":"playback.toggle","params":{}}}
+{"jsonrpc":"2.0","id":6,"method":"lumen.control","params":{"selection_id":"<observed current ID>","method":"playback.seek","params":{"position_secs":12.5,"expected_track_id":"<observed current MPRIS track ID>"}}}
+{"jsonrpc":"2.0","id":7,"method":"lumen.clear","params":{"selection_id":"<observed current ID>"}}
+```
+
+The original direct method names remain compatible for CLI/stock clients; do not use them as a
+fallback from the native Lumen guarded UI. If the daemon is too old to provide a guard, disable
+controls and prompt for an updated daemon. The UI keeps at most one pending intent and discards
+any not dispatched within 750 ms; it never automatically retries a command. The expected track
+ID is checked against the fresh MPRIS snapshot before SetPosition.
+
 `playback.play`, `playback.pause`, `playback.toggle`, `playback.stop`,
 `playback.next`, `playback.previous`, `playback.seek` with `{"position_secs":12.5}`,
 and `playback.set_volume` with `{"volume":0.72}`.
@@ -86,7 +104,7 @@ the control request was accepted by the selected media session, not proof the tr
 was buffered or streaming. Refresh status after commands; no optimistic disc spin
 or elapsed timer if the real state is not Playing.
 
-`browser.clear` retires Lumen's selected session. `events.subscribe` emits bounded/latest
+`lumen.clear` retires only the observed selected session; `browser.clear` remains the legacy CLI operation. `events.subscribe` emits bounded/latest
 `event.track_state` notifications; subscribe once and re-establish on disconnect. Use one
 background request worker, no UI-thread blocking or thread-per-click. A status request
 every ~2 seconds plus monotonic local interpolation while Playing is adequate for v1;

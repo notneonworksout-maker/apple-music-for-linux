@@ -29,6 +29,8 @@ pub struct FrontendSnapshot {
     pub backend_mode:String,
     pub phase:SessionPhase,
     pub selected_player:Option<String>,
+    #[serde(default)]
+    pub selection_id:Option<String>,
     pub browser_owner_pid:Option<u32>,
     pub source:SourceConfidence,
     pub authorization:String,
@@ -59,6 +61,7 @@ impl FrontendSnapshot {
         let caps=if ready {v.get("capabilities").cloned().and_then(|v|serde_json::from_value(v).ok()).unwrap_or_default()}else{FrontendCapabilities::default()};
         Self{version:FRONTEND_CONTRACT_VERSION,backend_mode:"official_browser".into(),phase,selected_player:selected,
             browser_owner_pid:if ready{v.get("browser_owner_pid").and_then(Value::as_u64).and_then(|p|u32::try_from(p).ok())}else{None},
+            selection_id:if ready{v.get("selection_id").and_then(Value::as_str).filter(|s|s.len()==32&&s.bytes().all(|c|c.is_ascii_hexdigit())).map(str::to_owned)}else{None},
             source, authorization:"browser_managed".into(), can_control:ready, capabilities:caps,
             track:if ready{track}else{None},error}
     }
@@ -70,7 +73,7 @@ pub fn describe_browser(request_frame_limit:usize)->Value{
         "backend_mode":"official_browser","available":true,
         "transport":{"jsonrpc":"2.0","framing":"newline_delimited_utf8","request_max_bytes":request_frame_limit,"reply_max_bytes":MAX_RPC_REPLY_BYTES},
         "methods":{"describe":"lumen.describe","status":"lumen.status","discover":"browser.list","select":"browser.select",
-            "clear":"browser.clear","subscribe":"events.subscribe","play":"playback.play","pause":"playback.pause","toggle":"playback.toggle",
+            "clear":"browser.clear","guarded_clear":"lumen.clear","guarded_control":"lumen.control","subscribe":"events.subscribe","play":"playback.play","pause":"playback.pause","toggle":"playback.toggle",
             "stop":"playback.stop","next":"playback.next","previous":"playback.previous","seek":"playback.seek","volume":"playback.set_volume"},
         "authentication":{"mode":"browser_managed","login_url":APPLE_MUSIC_WEB_URL,"account_details_available":false,"native_sign_out":false},
         "features":{"current_track_metadata":true,"approved_artwork_reference":true,"native_streaming":false,

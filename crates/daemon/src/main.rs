@@ -43,6 +43,8 @@ impl BackendMode {
 
 struct BrowserSelection {
     generation: u64,
+    // Opaque incarnation, not a credential; guards UI commands across daemon restarts.
+    selection_id: Option<String>,
     player: Option<Arc<dyn BrowserControl>>,
     selecting: bool,
     // Each generation has its own RAII I/O permit. A superseded read
@@ -51,14 +53,22 @@ struct BrowserSelection {
 }
 impl Default for BrowserSelection {
     fn default() -> Self {
-        Self { generation: 0, player: None, selecting: false, io: Arc::new(Semaphore::new(1)) }
+        Self { generation: 0, selection_id: None, player: None, selecting: false, io: Arc::new(Semaphore::new(1)) }
     }
 }
 impl BrowserSelection {
     fn next_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.selection_id = new_selection_id();
         self.io = Arc::new(Semaphore::new(1));
     }
+}
+
+fn new_selection_id()->Option<String>{
+    use std::io::Read;
+    let mut random=[0u8;16];
+    std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut random).ok()?;
+    Some(random.iter().map(|b|format!("{b:02x}")).collect())
 }
 
 struct DaemonState {
@@ -118,6 +128,10 @@ impl DaemonState {
     }
 
     async fn call_worker(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_worker_for_selection(method,params,None).await
+    }
+
+    async fn call_worker_for_selection(&self, method: &str, params: Value, expected:Option<&str>) -> Result<Value> {
         if self.mode == BackendMode::Browser {
             if method == "auth.status" {
                 return Ok(json!({"authorized":null,"status":"browser_managed"}));
@@ -131,6 +145,11 @@ impl DaemonState {
             let mut browser = self.browser.try_lock()
                 .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
             if browser.selecting { return Err(anyhow!("Browser selection in progress")); }
+            if let Some(expected)=expected {
+                if browser.selection_id.as_deref()!=Some(expected){
+                    return Err(anyhow!("Browser selection changed; refresh and retry explicitly"));
+                }
+            }
             let selected = browser.player.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
             let _permit = browser.io.clone().try_acquire_owned()
                 .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
@@ -199,6 +218,9 @@ impl DaemonState {
                         snapshot["can_control"]=json!(false);
                         snapshot["error"]=json!(reason);
                     }
+                }
+                if snapshot.get("can_control").and_then(Value::as_bool)==Some(true){
+                    snapshot["selection_id"]=json!(browser.selection_id);
                 }
                 snapshot
             }
@@ -285,7 +307,8 @@ impl DaemonState {
         }
         browser.selecting=false;
         match result {
-            Ok((player,snapshot,track))=>{
+            Ok((player,mut snapshot,track))=>{
+                snapshot["selection_id"]=json!(browser.selection_id);
                 browser.player=Some(player);
                 self.publish_browser_track(track);
                 Ok(snapshot)
@@ -296,6 +319,16 @@ impl DaemonState {
                 Err(error)
             }
         }
+    }
+
+    async fn clear_browser_for_selection(&self,expected:&str)->Result<()>{
+        let mut browser=self.browser.try_lock().map_err(|_|anyhow!("Browser session busy; retry explicitly"))?;
+        if browser.selection_id.as_deref()!=Some(expected)||browser.player.is_none(){
+            return Err(anyhow!("Browser selection changed; refresh and retry explicitly"));
+        }
+        browser.next_generation();browser.player=None;browser.selecting=false;
+        if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Disconnected;}
+        self.reset_browser_track();Ok(())
     }
 
     async fn clear_browser(&self) {
@@ -957,7 +990,32 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
                 let browser=state.browser_status().await;
                 RpcResponse::ok(id,json!(am_core::frontend::FrontendSnapshot::from_browser_status(&browser)))
             }
-            "lumen.describe"|"lumen.status"=>{
+            "lumen.control" if state.mode==BackendMode::Browser=>{
+                let selected=req.params.get("selection_id").and_then(Value::as_str).filter(|s|s.len()==32);
+                let method=req.params.get("method").and_then(Value::as_str).filter(|m|matches!(*m,
+                    "playback.play"|"playback.pause"|"playback.toggle"|"playback.stop"|"playback.next"|"playback.previous"|"playback.seek"|"playback.set_volume"));
+                match (selected,method,req.params.get("params").filter(|v|v.is_object())){
+                    (Some(selected),Some(method),Some(params))=>{
+                        if method=="playback.seek"&&params.get("expected_track_id").and_then(Value::as_str).filter(|s|!s.is_empty()).is_none(){
+                            RpcResponse::err(id,-32602,"Seek requires the observed track ID")
+                        }else{
+                            match state.call_worker_for_selection(method,params.clone(),Some(selected)).await{
+                                Ok(result)=>RpcResponse::ok(id,result),Err(e)=>RpcResponse::err(id,-32000,e.to_string())
+                            }
+                        }
+                    }
+                    _=>RpcResponse::err(id,-32602,"Guarded control requires a selection ID, supported method and parameter object")
+                }
+            }
+            "lumen.clear" if state.mode==BackendMode::Browser=>{
+                match req.params.get("selection_id").and_then(Value::as_str).filter(|s|s.len()==32){
+                    Some(selected)=>match state.clear_browser_for_selection(selected).await{
+                        Ok(())=>RpcResponse::ok(id,json!({"selected":null})),Err(e)=>RpcResponse::err(id,-32000,e.to_string())
+                    },
+                    None=>RpcResponse::err(id,-32602,"Guarded clear requires a selection ID")
+                }
+            }
+            "lumen.describe"|"lumen.status"|"lumen.control"|"lumen.clear"=>{
                 RpcResponse::err(id,-32000,"Lumen frontend v1 requires the default official-browser backend")
             }
             "browser.status" if state.mode == BackendMode::Browser => {
@@ -1999,6 +2057,37 @@ mod stream_tests {
         assert_eq!(cleared["result"]["capabilities"]["play"],false);
         drop(client);
         tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_lumen_control_rejects_old_selection_even_same_browser_name(){
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let (d,c)=UnixStream::pair().unwrap();let handler=tokio::spawn(handle_client_stream(d,state.clone()));
+        let mut client=Peer::new(c);
+        let first=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        let install=first.clone();state.select_browser_with(async{Ok(install as Arc<dyn BrowserControl>)}).await.unwrap();
+        client.send(json!({"jsonrpc":"2.0","id":1,"method":"lumen.status"})).await;
+        let old=client.response(1).await["result"]["selection_id"].as_str().unwrap().to_owned();
+        client.send(json!({"jsonrpc":"2.0","id":2,"method":"lumen.control","params":{"selection_id":old,"method":"playback.toggle","params":{}}})).await;
+        assert_eq!(client.response(2).await["result"]["ok"],true);
+        let replacement=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        let install=replacement.clone();state.select_browser_with(async{Ok(install as Arc<dyn BrowserControl>)}).await.unwrap();
+        client.send(json!({"jsonrpc":"2.0","id":3,"method":"lumen.status"})).await;
+        let new=client.response(3).await["result"]["selection_id"].as_str().unwrap().to_owned();assert_ne!(old,new);
+        client.send(json!({"jsonrpc":"2.0","id":4,"method":"lumen.control","params":{"selection_id":old,"method":"playback.toggle","params":{}}})).await;
+        assert!(client.response(4).await.get("error").is_some());
+        client.send(json!({"jsonrpc":"2.0","id":5,"method":"lumen.clear","params":{"selection_id":old}})).await;
+        assert!(client.response(5).await.get("error").is_some());
+        client.send(json!({"jsonrpc":"2.0","id":6,"method":"lumen.control","params":{"selection_id":new,"method":"playback.seek","params":{"position_secs":3}}})).await;
+        assert!(client.response(6).await.get("error").is_some());
+        assert!(replacement.actions.lock().unwrap().is_empty());
+        client.send(json!({"jsonrpc":"2.0","id":7,"method":"lumen.control","params":{"selection_id":new,"method":"playback.toggle","params":{}}})).await;
+        assert_eq!(client.response(7).await["result"]["ok"],true);
+        assert_eq!(*first.actions.lock().unwrap(),vec!["playback.toggle"]);
+        assert_eq!(*replacement.actions.lock().unwrap(),vec!["playback.toggle"]);
+        client.send(json!({"jsonrpc":"2.0","id":8,"method":"lumen.clear","params":{"selection_id":new}})).await;
+        assert_eq!(client.response(8).await["result"]["selected"],Value::Null);
+        drop(client);tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
     }
 
 }
