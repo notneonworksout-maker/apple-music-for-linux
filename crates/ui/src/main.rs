@@ -319,7 +319,7 @@ fn main() {
         // Render the exact native scene without launching GTK or a browser.
         let profile=args.iter().any(|a|a=="--snapshot-profile");
         let fixture=args.iter().any(|a|a=="--snapshot-fixture");
-        if let Err(error)=lumen_visual::snapshot(path,profile,fixture) {
+        if let Err(error)=lumen_visual::snapshot(path,profile,fixture,args.iter().find_map(|a|a.strip_prefix("--snapshot-view="))) {
             eprintln!("Lumen native snapshot failed: {error}");std::process::exit(1);
         }
         return;

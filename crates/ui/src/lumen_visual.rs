@@ -16,13 +16,18 @@ const MUTED:u32=0x67847A;
 const ORANGE:u32=0xE07B36;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Mode{Deck,Archive,Tapes,Signal,Profile}
+pub enum Mode{Deck,Archive,Tapes,Signal,Profile,History}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
-pub enum Motion{Full,Economy,Reduced}
+pub enum Motion{Full,High,Economy,Reduced}
+impl Motion{
+    pub fn interval(self)->f64{match self{Self::Full=>1.0/60.0,Self::High=>1.0/120.0,Self::Economy=>1.0/30.0,Self::Reduced=>f64::INFINITY}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub enum ArchiveView{Shelf,Wave,Terminal}
 #[derive(Clone,Debug,PartialEq)]
 pub enum Action {
     Mode(Mode), OpenCase, Motion, Album(usize), Login, Discover, SelectBrowser(String), Confirm, Disconnect,
-    EditProfile, Previous, Next, Seek(f64), Volume(f64), Toggle,
+    EditProfile, EditTape, SearchArchive, ClearSearch, ArchiveView(ArchiveView), RefreshHistory, Previous, Next, Seek(f64), Volume(f64), VolumeDial, Toggle,
 }
 #[derive(Clone,Copy,Debug)]
 pub struct Rect{pub x:f64,pub y:f64,pub w:f64,pub h:f64}
@@ -41,21 +46,25 @@ pub const ALBUMS:[Album;9]=[
     Album{title:"Concrete Dreams",artist:"Morrow",kind:"Single",tracks:&[("Concrete Dreams",256),("Concrete Dreams (Reprise)",168)]},
     Album{title:"Understory",artist:"Fern Static",kind:"Album",tracks:&[("Understory",267),("Soft Moss",243),("The Clearing",312),("Night Bloom",293),("Rain Forms",261)]},
     Album{title:"Soft Machine",artist:"Phase Garden",kind:"Single",tracks:&[("Soft Machine",222),("Chrome Garden",184)]},
-    Album{title:"Nocturne FM",artist:"Sid's mixtapes",kind:"Mixtape",tracks:&[("Moon Signal",248),("Sleeping City",265),("First Snow",284),("Silent Transmission",316)]},
+    Album{title:"Nocturne FM",artist:"Local mixtapes",kind:"Mixtape",tracks:&[("Moon Signal",248),("Sleeping City",265),("First Snow",284),("Silent Transmission",316)]},
     Album{title:"Lover's Static",artist:"Iris Vale",kind:"Album",tracks:&[("Rosewater",232),("Quiet Room",268),("Lover's Static",302),("Paper Heart",211),("Ashes",290)]},
     Album{title:"Terminal Green",artist:"Circuit Youth",kind:"Single",tracks:&[("Terminal Green",240),("Frequency Shift",248)]},
 ];
 
+#[derive(Clone,PartialEq,serde::Deserialize)]
+pub struct LocalObservation{
+    pub title:String,pub artist:String,pub album:String,pub observed_secs:f64,pub observed_at:i64,
+}
 #[derive(Clone,PartialEq)]
 pub struct Model {
     pub mode:Mode,pub motion:Motion,pub selected:usize,pub open:f64,pub target_open:bool,pending_album:Option<usize>,
     pub rotation:f64,pub tilt:f64,pub tilt_target:f64,pub status:FrontendSnapshot,pub fixture:bool,
-    pub browsers:Vec<String>,pub browser_choice:Option<String>,pub feedback:String,pub local_profile:String,
+    pub browsers:Vec<String>,pub browser_choice:Option<String>,pub feedback:String,pub local_profile:String,pub archive_view:ArchiveView,pub archive_query:String,pub tape_label:String,pub tape_side:String,pub history:Vec<LocalObservation>,pub history_message:String,
 }
 impl Default for Model{
     fn default()->Self{Self{mode:Mode::Deck,motion:Motion::Full,selected:0,open:1.0,target_open:true,pending_album:None,
         rotation:0.0,tilt:0.0,tilt_target:0.0,status:FrontendSnapshot::from_browser_status(&json!({})),fixture:false,
-        browsers:vec![],browser_choice:None,feedback:"Open Apple Music and select an active media session.".into(),local_profile:"Lumen listener".into()}}
+        browsers:vec![],browser_choice:None,feedback:"Open Apple Music and select an active media session.".into(),local_profile:"Lumen listener".into(),archive_view:ArchiveView::Shelf,archive_query:String::new(),tape_label:"Nocturne FM".into(),tape_side:"A · STEREO".into(),history:vec![],history_message:"Refresh to load local observations.".into()}}
 }
 impl Model{
     pub fn preview(profile:bool)->Self{
@@ -68,6 +77,10 @@ impl Model{
         m.rotation=0.65;m.feedback="Synthetic daemon fixture — not live Apple Music playback".into();
         if profile{m.mode=Mode::Profile;m.browsers=vec!["org.mpris.MediaPlayer2.firefox.fixture".into()];m.browser_choice=m.browsers.first().cloned();}
         m
+    }
+    pub fn archive_results(&self)->Vec<usize>{
+        let q=self.archive_query.trim().to_lowercase();
+        ALBUMS.iter().enumerate().filter(|(_,a)|q.is_empty()||a.title.to_lowercase().contains(&q)||a.artist.to_lowercase().contains(&q)||a.kind.to_lowercase().contains(&q)).map(|(i,_)|i).collect()
     }
     pub fn ready(&self)->bool{self.status.phase==SessionPhase::Ready&&self.status.can_control&&self.status.selection_id.is_some()}
     pub fn playing(&self)->bool{self.ready()&&self.status.track.as_ref().map(|t|t.status=="Playing").unwrap_or(false)}
@@ -244,7 +257,7 @@ fn draw_case(c:&Context,a:&Assets,m:&Model,region:Rect){
     let p=m.open*m.open*(3.0-2.0*m.open);
     let size=region.h.min(region.w*0.48)-34.0;let x=region.x+region.w*0.50-size/2.0+p*size*0.35;
     let y=region.y+(region.h-size)/2.0+5.0;
-    let _=c.save();c.translate(x+size/2.0,y+size/2.0);c.rotate(m.tilt*0.012);c.translate(-size/2.0,-size/2.0);
+    let _=c.save();c.translate(x+size/2.0,y+size/2.0);c.rotate(m.tilt*0.055);c.scale(1.0-0.024*m.tilt.abs(),1.0);c.translate(-size/2.0,-size/2.0);
     let tray=Rect::new(0.0,0.0,size,size);
     for i in 0..8 {let n=i as f64; c.set_source_rgba(0.01,0.04,0.05,0.07);
         rounded(c,Rect::new(7.0+n,11.0+n,size+2.0*n,size+2.0*n),7.0+n);let _=c.fill();}
@@ -260,7 +273,13 @@ fn draw_case(c:&Context,a:&Assets,m:&Model,region:Rect){
     if cosine<0.0{c.translate(-size,0.0);}
     let lid=Rect::new(0.0,0.0,size,size);
     gradfill(c,lid,0xC7D8CF,0x546D65,4.0);
-    if !real{art(c,a,m.selected,Rect::new(10.0,10.0,size-20.0,size-20.0));}
+    if !real{
+        art(c,a,m.selected,Rect::new(10.0,10.0,size-20.0,size-20.0));
+        let band=Rect::new(10.0,size-64.0,size-20.0,54.0);
+        c.set_source_rgba(0.03,0.08,0.10,0.58);c.rectangle(band.x,band.y,band.w,band.h);let _=c.fill();
+        fit(c,band.x+8.0,band.y+26.0,ALBUMS[m.selected].title,16.0,0xF1F2E8,true,band.w-16.0);
+        fit(c,band.x+8.0,band.y+43.0,ALBUMS[m.selected].artist,10.0,0xCFDED4,false,band.w-16.0);
+    }
     else{lcd(c,Rect::new(10.0,10.0,size-20.0,size-20.0));live_art(c,a,Rect::new(10.0,10.0,size-20.0,size-20.0));}
     if cosine<0.0{c.set_source_rgba(0.06,0.14,0.13,0.38);c.rectangle(10.0,10.0,size-20.0,size-20.0);let _=c.fill();}
     stroke(c,lid,0x9BAD9E,4.0,4.0);fill(c,Rect::new(0.0,0.0,7.0,size),0x263D38,1.0);
@@ -285,7 +304,7 @@ fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:b
     for (i,(mode,label)) in [(Mode::Deck,"◉ LISTENING"),(Mode::Archive,"▥ ARCHIVE"),(Mode::Tapes,"▣ MIXTAPES"),(Mode::Signal,"≋ SIGNAL")].into_iter().enumerate(){
         button(c,&mut hits,Rect::new(374.0+i as f64*146.0,35.0,139.0,35.0),label,Action::Mode(mode),true,m.mode==mode);
     }
-    button(c,&mut hits,Rect::new(984.0,36.0,119.0,33.0),match m.motion{Motion::Full=>"MOTION 60",Motion::Economy=>"ECO 30",Motion::Reduced=>"MOTION OFF"},Action::Motion,true,false);
+    button(c,&mut hits,Rect::new(984.0,36.0,119.0,33.0),match m.motion{Motion::Full=>"MOTION 60",Motion::High=>"MOTION 120",Motion::Economy=>"ECO 30",Motion::Reduced=>"MOTION OFF"},Action::Motion,true,false);
     button(c,&mut hits,Rect::new(1115.0,36.0,122.0,33.0),"APPLE SIGN IN",Action::Login,true,false);
     button(c,&mut hits,Rect::new(1248.0,36.0,164.0,33.0),"PROFILE / SETTINGS",Action::Mode(Mode::Profile),true,m.mode==Mode::Profile);
     let active=m.ready();
@@ -337,7 +356,9 @@ fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:b
         text(c,51.0,128.0,"PHYSICAL MEDIA ARCHIVE",12.0,ORANGE,true,true);
         text(c,51.0,158.0,if m.mode==Mode::Tapes{"Cassette collection"}else{"Your reference collection"},27.0,PHOSPHOR,true,false);
         text(c,1000.0,155.0,"DEMO / NOT APPLE MUSIC LIBRARY",12.0,0xB1CAAF,true,true);
-        shelf(c,a,m,&mut hits,Rect::new(30.0,194.0,1380.0,575.0),true);
+        if m.mode==Mode::Tapes{tape_room(c,a,m,&mut hits);}else{archive_room(c,a,m,&mut hits);}
+    }else if m.mode==Mode::History{
+        history_room(c,m,&mut hits);
     }else if m.mode==Mode::Signal {
         lcd(c,Rect::new(30.0,101.0,1380.0,77.0));text(c,50.0,130.0,"SIGNAL ROOM / AUDIO ANALYSIS",12.0,ORANGE,true,true);
         text(c,50.0,160.0,"Provider does not expose PCM signal or DSP",25.0,PHOSPHOR,true,false);
@@ -355,7 +376,7 @@ fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:b
         button(c,&mut hits,Rect::new(50.0,352.0,288.0,45.0),"OPEN APPLE MUSIC / ACCOUNT",Action::Login,true,false);
         button(c,&mut hits,Rect::new(352.0,352.0,325.0,45.0),"FIND ACTIVE BROWSER SESSION",Action::Discover,true,false);
         text(c,56.0,435.0,"Local interface preferences",19.0,INK,true,false);
-        button(c,&mut hits,Rect::new(50.0,454.0,212.0,39.0),match m.motion{Motion::Full=>"MOTION: FULL",Motion::Economy=>"MOTION: ECONOMY",Motion::Reduced=>"MOTION: REDUCED"},Action::Motion,true,false);
+        button(c,&mut hits,Rect::new(50.0,454.0,212.0,39.0),match m.motion{Motion::Full=>"MOTION: 60",Motion::High=>"MOTION: 120",Motion::Economy=>"MOTION: ECONOMY",Motion::Reduced=>"MOTION: REDUCED"},Action::Motion,true,false);
         text(c,56.0,520.0,"Local profile (not an Apple Account identity)",12.0,INK,true,true);
         fit(c,56.0,545.0,&m.local_profile,17.0,INK,true,340.0);
         button(c,&mut hits,Rect::new(422.0,517.0,255.0,36.0),"EDIT LOCAL PROFILE",Action::EditProfile,true,false);
@@ -363,7 +384,7 @@ fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:b
         let source=match m.status.source{SourceConfidence::ApplePageReported=>"Apple Music page URL reported",SourceConfidence::BrowserSelectedUnverified=>"Browser selected; page unverified",SourceConfidence::OtherPage=>"Different media page",SourceConfidence::Unknown=>"No source evidence"};
         fit(c,56.0,610.0,source,15.0,INK,true,600.0);
         text(c,56.0,643.0,"Use the official browser for sign-out and account management.",12.0,MUTED,false,false);
-        button(c,&mut hits,Rect::new(50.0,696.0,625.0,42.0),"DISCONNECT LUMEN CONTROLLER",Action::Disconnect,m.status.selected_player.is_some(),false);
+        button(c,&mut hits,Rect::new(50.0,696.0,625.0,42.0),"DISCONNECT LUMEN CONTROLLER",Action::Disconnect,m.ready(),false);
         let q=Rect::new(721.0,194.0,689.0,575.0);lcd(c,q);
         text(c,746.0,230.0,"MEDIA SESSION SELECTOR",13.0,PHOSPHOR,true,true);
         text(c,746.0,254.0,"Choose a browser, then explicitly confirm its active Apple Music page.",12.0,0xACC6AA,false,false);
@@ -385,6 +406,11 @@ fn draw_deck_overlay(c:&Context,a:&Assets,m:&Model){
     draw_case(c,a,m,Rect::new(55.0,232.0,775.0,290.0));
     text(c,53.0,536.0,"● COMPACT DISC  /  DIGITAL STEREO",11.0,0xB2CEC1,true,true);
     text(c,719.0,536.0,"CLICK / TILT",10.0,0xADC6B6,false,true);
+}
+pub fn draw_focus(c:&Context,r:Rect,w:f64,h:f64){
+    let _=c.save();let scale=(w/W).min(h/H);c.translate((w-W*scale)/2.0,(h-H*scale)/2.0);c.scale(scale,scale);
+    stroke(c,Rect::new(r.x-3.0,r.y-3.0,r.w+6.0,r.h+6.0),ORANGE,5.0,2.0);
+    let _=c.restore();
 }
 pub fn render(c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
     render_base(c,a,m,w,h,true)
@@ -419,6 +445,116 @@ impl SceneCache{
 }
 pub fn render_cached(cache:&mut SceneCache,c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
     cache.render(c,a,m,w,h)
+}
+fn archive_room(c:&Context,a:&Assets,m:&Model,hits:&mut Vec<Hit>){
+    let body=Rect::new(30.0,194.0,1380.0,575.0);lcd(c,body);
+    let ids=m.archive_results();
+    text(c,52.0,225.0,"REFERENCE DISC LIBRARY",12.0,ORANGE,true,true);
+    fit(c,52.0,251.0,&format!("{} records  /  {}",ids.len(),if m.archive_query.is_empty(){"All reference records".into()}else{format!("Search: {}",m.archive_query)}),16.0,PHOSPHOR,true,700.0);
+    button(c,hits,Rect::new(625.0,211.0,152.0,36.0),"LOCAL HISTORY",Action::Mode(Mode::History),true,false);
+    button(c,hits,Rect::new(785.0,211.0,124.0,36.0),"SEARCH",Action::SearchArchive,true,false);
+    button(c,hits,Rect::new(917.0,211.0,94.0,36.0),"CLEAR",Action::ClearSearch,!m.archive_query.is_empty(),false);
+    for (i,(view,label)) in [(ArchiveView::Wave,"WAVE"),(ArchiveView::Shelf,"SHELF"),(ArchiveView::Terminal,"TERMINAL")].into_iter().enumerate(){
+        button(c,hits,Rect::new(1018.0+i as f64*122.0,211.0,116.0,36.0),label,Action::ArchiveView(view),true,m.archive_view==view);
+    }
+    if ids.is_empty(){center(c,Rect::new(100.0,330.0,1240.0,180.0),"No reference records match.",23.0,PHOSPHOR,true);return;}
+    match m.archive_view{
+        ArchiveView::Terminal=>{
+            for (i,col) in [(0,"NO."),(1,"TITLE"),(2,"ARTIST"),(3,"FORMAT"),(4,"TRACKS")]{text(c,[54.0,125.0,615.0,1085.0,1304.0][i],282.0,col,11.0,0x8EAD99,true,true);}
+            for (row,index) in ids.iter().enumerate(){
+                let y=292.0+row as f64*46.0;let record=&ALBUMS[*index];let selected=m.selected==*index;
+                let r=Rect::new(48.0,y,1343.0,43.0);fill(c,r,if selected{0x53765C}else if row%2==0{0x274B3A}else{0x1C3C31},3.0);
+                text(c,58.0,y+27.0,&format!("{:02}",row+1),13.0,0xA1BD9A,true,true);
+                fit(c,125.0,y+27.0,record.title,16.0,PHOSPHOR,true,455.0);fit(c,615.0,y+27.0,record.artist,14.0,0xB6D0B0,false,420.0);
+                text(c,1085.0,y+27.0,record.kind,12.0,0xA1BD9A,true,true);text(c,1304.0,y+27.0,&record.tracks.len().to_string(),12.0,PHOSPHOR,true,true);
+                hits.push(Hit{rect:r,action:Action::Album(*index),enabled:true});
+            }
+        }
+        ArchiveView::Shelf=>{
+            for (row,chunk) in ids.chunks(5).enumerate(){
+                let y=282.0+row as f64*223.0;
+                gradfill(c,Rect::new(52.0,y+173.0,1336.0,12.0),0x6B9883,0x294F42,2.0);
+                for (i,index) in chunk.iter().enumerate(){let x=72.0+i as f64*266.0;
+                    let r=Rect::new(x,y,169.0,169.0);physical_record(c,a,m,*index,r);
+                    fit(c,x,y+203.0,ALBUMS[*index].title,15.0,PHOSPHOR,true,243.0);
+                    fit(c,x+181.0,y+79.0,ALBUMS[*index].artist,10.0,0xA5C0A6,false,74.0);
+                    hits.push(Hit{rect:Rect::new(x,y,249.0,209.0),action:Action::Album(*index),enabled:true});
+                }
+            }
+        }
+        ArchiveView::Wave=>{
+            // A deliberately finite depth-fanned collection. Scale affects the entire
+            // physical object, never stretches the square art.
+            let mid=ids.len().saturating_sub(1) as f64/2.0;
+            let spacing=if ids.len()>1{(1140.0/(ids.len()-1)as f64).min(240.0)}else{0.0};
+            let mut placements=Vec::new();
+            for (i,index) in ids.iter().enumerate(){
+                let d=(i as f64-mid).abs();let side=(226.0-d*21.0).max(130.0);
+                let center=720.0+(i as f64-mid)*spacing;
+                placements.push((d,*index,Rect::new(center-side/2.0,405.0+d*12.0,side,side)));
+            }
+            placements.sort_by(|a,b|b.0.total_cmp(&a.0));
+            for (_,index,r) in placements{
+                physical_record(c,a,m,index,r);
+                fit(c,r.x,r.y+r.h+24.0,ALBUMS[index].title,12.0,PHOSPHOR,true,r.w);
+                hits.push(Hit{rect:Rect::new(r.x,r.y,r.w,r.h+30.0),action:Action::Album(index),enabled:true});
+            }
+            text(c,66.0,729.0,"WAVE / DEPTH-FANNED RECORDS — SELECT TO OPEN THE OPTICAL DECK",12.0,0x9EBBA5,true,true);
+        }
+    }
+}
+fn physical_record(c:&Context,a:&Assets,m:&Model,index:usize,r:Rect){
+    fill(c,Rect::new(r.x+7.0,r.y+8.0,r.w,r.h),0x0B2925,4.0);
+    gradfill(c,r,0xBCCEC1,0x516D62,4.0);
+    if ALBUMS[index].kind=="Mixtape"{cassette(c,a,Rect::new(r.x+5.0,r.y+12.0,r.w-10.0,r.h-24.0));}
+    else{art(c,a,index,Rect::new(r.x+9.0,r.y+7.0,r.w-16.0,r.h-14.0));}
+    line(c,r.x+4.0,r.y+7.0,r.x+4.0,r.y+r.h-7.0,0xD2E2D5,2.0);
+    stroke(c,r,if index==m.selected{ORANGE}else{0x87A394},4.0,if index==m.selected{3.0}else{1.5});
+}
+fn history_room(c:&Context,m:&Model,hits:&mut Vec<Hit>){
+    lcd(c,Rect::new(30.0,101.0,1380.0,77.0));
+    text(c,51.0,129.0,"LUMEN / PERSONAL LISTENING DIARY",12.0,ORANGE,true,true);
+    text(c,51.0,159.0,"Observed listening history",27.0,PHOSPHOR,true,false);
+    let r=Rect::new(30.0,194.0,1380.0,575.0);lcd(c,r);
+    fit(c,54.0,228.0,&m.history_message,15.0,PHOSPHOR,true,850.0);
+    text(c,54.0,254.0,"Only verified Apple-page playback progress observed while Lumen polls; no remote scrobbles.",12.0,0x9EBAA6,false,false);
+    button(c,hits,Rect::new(1113.0,212.0,130.0,35.0),"REFRESH",Action::RefreshHistory,true,false);
+    button(c,hits,Rect::new(1251.0,212.0,133.0,35.0),"ARCHIVE",Action::Mode(Mode::Archive),true,false);
+    if m.history.is_empty(){
+        center(c,Rect::new(80.0,340.0,1280.0,130.0),"No recorded listening observations yet.",23.0,PHOSPHOR,true);
+        text(c,101.0,510.0,"After a verified session reports enough playing progress, it is recorded locally.",14.0,0xA7C3AD,false,false);
+    }else{
+        for (x,heading) in [(57.0,"TRACK"),(475.0,"ARTIST"),(800.0,"ALBUM"),(1108.0,"OBSERVED"),(1230.0,"WHEN")]{text(c,x,286.0,heading,11.0,0x97B69E,true,true);}
+        for (i,row) in m.history.iter().take(10).enumerate(){
+            let y=297.0+i as f64*43.0;fill(c,Rect::new(49.0,y,1343.0,40.0),if i%2==0{0x294B3A}else{0x1C3C31},3.0);
+            fit(c,57.0,y+25.0,&row.title,14.0,PHOSPHOR,true,400.0);fit(c,475.0,y+25.0,&row.artist,13.0,0xBED3B5,false,300.0);
+            fit(c,800.0,y+25.0,&row.album,13.0,0xBED3B5,false,290.0);
+            text(c,1108.0,y+25.0,&tc(row.observed_secs),12.0,PHOSPHOR,true,true);
+            let when=gtk4::glib::DateTime::from_unix_local(row.observed_at).ok().and_then(|v|v.format("%b %d · %H:%M").ok()).map(|s|s.to_string()).unwrap_or_else(||"Unknown".into());
+            fit(c,1230.0,y+25.0,&when,11.0,0x9EBAA6,false,150.0);
+        }
+    }
+}
+fn tape_room(c:&Context,a:&Assets,m:&Model,hits:&mut Vec<Hit>){
+    let r=Rect::new(30.0,194.0,1380.0,575.0);lcd(c,r);
+    text(c,55.0,231.0,"LOCAL CASSETTE LABEL WORKSHOP",13.0,ORANGE,true,true);
+    fit(c,55.0,268.0,&m.tape_label,27.0,PHOSPHOR,true,600.0);
+    text(c,55.0,292.0,"Personal labels are kept locally; this is not an Apple Music playlist.",13.0,0x9EBBA5,false,false);
+    let photo=Rect::new(83.0,333.0,698.0,365.0);
+    for i in 0..5{fill(c,Rect::new(photo.x+9.0+i as f64*2.0,photo.y+11.0+i as f64*2.0,photo.w,photo.h),0x0D2925,15.0);}
+    cassette(c,a,photo);
+    let label=Rect::new(224.0,377.0,418.0,67.0);
+    gradfill(c,label,0xF2E8CD,0xDCCDA8,4.0);stroke(c,label,0xA99D7E,3.0,1.0);
+    fit(c,label.x+14.0,label.y+30.0,&m.tape_label,20.0,0x343B38,true,label.w-28.0);
+    fit(c,label.x+14.0,label.y+52.0,&m.tape_side,12.0,0x535C4D,false,label.w-28.0);
+    let p=Rect::new(840.0,317.0,539.0,392.0);gradfill(c,p,0xC1D1C3,0x8FA89A,7.0);
+    text(c,869.0,356.0,"LABEL MAKER / SIDE A",14.0,INK,true,true);
+    lcd(c,Rect::new(863.0,378.0,492.0,114.0));
+    text(c,881.0,402.0,"TAPE NAME",10.0,0x9FBEA2,true,true);fit(c,881.0,434.0,&m.tape_label,25.0,PHOSPHOR,true,452.0);
+    fit(c,881.0,467.0,&m.tape_side,14.0,0x9FBEA2,false,452.0);
+    button(c,hits,Rect::new(863.0,520.0,492.0,45.0),"EDIT LOCAL LABEL",Action::EditTape,true,false);
+    button(c,hits,Rect::new(863.0,580.0,492.0,42.0),"INSPECT REFERENCE TRACKLIST",Action::Album(6),true,false);
+    text(c,870.0,664.0,"Reference artwork only; playback is browser-owned.",13.0,INK,false,false);
 }
 fn shelf(c:&Context,a:&Assets,m:&Model,hits:&mut Vec<Hit>,r:Rect,large:bool){
     lcd(c,r);text(c,r.x+18.0,r.y+28.0,"YOUR RECORDS / FICTIONAL REFERENCE",11.0,ORANGE,true,true);
@@ -472,14 +608,24 @@ fn transport(c:&Context,a:&Assets,m:&Model,hits:&mut Vec<Hit>){
     grad.add_color_stop_rgb(0.0,0.93,0.96,0.9);grad.add_color_stop_rgb(1.0,0.48,0.63,0.56);
     let _=c.set_source(&grad);c.arc(1121.0,835.0,26.0,0.0,2.0*PI);let _=c.fill();
     let angle=PI*0.75+volume*PI*1.5;line(c,1121.0,835.0,1121.0+angle.cos()*20.0,835.0+angle.sin()*20.0,INK,3.0);
+    hits.push(Hit{rect:Rect::new(1091.0,805.0,60.0,60.0),action:Action::VolumeDial,enabled:ready&&caps.volume});
     lcd(c,Rect::new(1162.0,807.0,119.0,52.0));text(c,1174.0,827.0,"VOLUME",9.0,0xAAC2A8,true,true);
     text(c,1176.0,848.0,&format!("{:02}",(volume*100.0).round()as u32),20.0,PHOSPHOR,true,true);
     let slider=Rect::new(1292.0,830.0,101.0,10.0);fill(c,slider,0x658073,4.0);
     if volume>0.0{fill(c,Rect::new(slider.x,slider.y,slider.w*volume,slider.h),0xB4E2AB,3.0);}
     hits.push(Hit{rect:Rect::new(slider.x,820.0,slider.w,30.0),action:Action::Volume(0.0),enabled:ready&&caps.volume});
 }
-pub fn snapshot(path:&str,profile:bool,fixture:bool)->anyhow::Result<()>{
-    let assets=Assets::load()?;let model=if fixture{Model::preview(profile)}else{let mut m=Model::default();if profile{m.mode=Mode::Profile}m};
+pub fn snapshot(path:&str,profile:bool,fixture:bool,view:Option<&str>)->anyhow::Result<()>{
+    let assets=Assets::load()?;let mut model=if fixture{Model::preview(profile)}else{let mut m=Model::default();if profile{m.mode=Mode::Profile}m};
+    match view{
+        Some("archive")=>model.mode=Mode::Archive,
+        Some("wave")=>{model.mode=Mode::Archive;model.archive_view=ArchiveView::Wave;}
+        Some("terminal")=>{model.mode=Mode::Archive;model.archive_view=ArchiveView::Terminal;}
+        Some("tapes")=>model.mode=Mode::Tapes,
+        Some("signal")=>model.mode=Mode::Signal,
+        Some("history")=>model.mode=Mode::History,
+        _=>{}
+    }
     let mut surface=ImageSurface::create(Format::ARgb32,W as i32,H as i32)?;
     {let c=Context::new(&surface)?;render(&c,&assets,&model,W,H);c.status()?;}
     surface.flush();let stride=surface.stride()as usize;let mut rgba=vec![0u8;W as usize*H as usize*4];
@@ -536,6 +682,12 @@ mod tests{
         let c=Context::new(&cached).unwrap();render_cached(&mut cache,&c,&a,&m,W,H);
         assert_eq!(cache.rebuilds,2);
         m.mode=Mode::Profile;render_cached(&mut cache,&c,&a,&m,W,H);assert!(cache.entry.is_none());
+    }
+    #[test]fn reference_archive_filter_is_case_insensitive_and_exact_scope(){
+        let mut m=Model::default();m.archive_query="  VIOLET ".into();assert_eq!(m.archive_results(),vec![1]);
+        m.archive_query="mixtape".into();assert_eq!(m.archive_results(),vec![6]);
+        m.archive_query="not a record".into();assert!(m.archive_results().is_empty());
+        m.archive_query.clear();assert_eq!(m.archive_results().len(),9);
     }
     #[test]fn album_switch_closes_before_swapping_and_reopens(){
         let mut m=Model::default();m.select_album(1);
