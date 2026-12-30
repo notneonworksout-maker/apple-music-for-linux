@@ -4,6 +4,7 @@ mod scrobbler;
 mod worker_connection;
 mod instance;
 mod backend;
+mod shutdown;
 
 use am_core::config::AppConfig;
 use am_core::dsp::{builtin_dsp_presets, DspConfig, EQ_FREQUENCIES};
@@ -448,6 +449,8 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         *slot = Some(worker_conn.clone());
         if let Ok(mut backend) = state.backend.write() { *backend = BackendStatus::Initializing; }
         if let Ok(mut authorized) = state.authorized.write() { *authorized = false; }
+        if let Ok(mut storefront) = state.storefront.write() { storefront.clear(); }
+        if let Ok(mut version) = state.widevine_version.write() { version.clear(); }
         state.broadcast_event("event.worker_status", json!({ "connected": true }));
     }
 
@@ -622,6 +625,8 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
             *slot = None;
             if let Ok(mut backend) = state.backend.write() { *backend = BackendStatus::Disconnected; }
             if let Ok(mut authorized) = state.authorized.write() { *authorized = false; }
+            if let Ok(mut storefront) = state.storefront.write() { storefront.clear(); }
+            if let Ok(mut version) = state.widevine_version.write() { version.clear(); }
             if let Ok(mut track) = state.track.write() {
                 *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
             }
@@ -1147,9 +1152,8 @@ async fn main() -> Result<()> {
     }
     if let Some(ref mut child) = worker_child {
         // Give an owned worker a bounded grace period, then terminate/reap.
-        if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        if let Err(e) = shutdown::reap_owned_child(child, std::time::Duration::from_secs(2)).await {
+            eprintln!("[apple-music-daemon] Worker shutdown failed: {e}");
         }
     } else if let Some(ref conn) = worker {
         let mut closed = conn.subscribe_closed();

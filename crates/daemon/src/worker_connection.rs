@@ -72,11 +72,14 @@ impl WorkerConnection {
                 return Err(anyhow!("Worker request capacity exceeded"));
             }
             pending.insert(id, resp_tx);
+            // Serialize channel publication with close so a retired worker
+            // cannot receive a newly accepted request after its close.
+            if self.tx.send(line).is_err() {
+                pending.remove(&id);
+                return Err(anyhow!("Headless audio worker disconnected"));
+            }
         }
         let _guard = PendingGuard { connection: self, id };
-        if self.tx.send(line).is_err() {
-            return Err(anyhow!("Headless audio worker disconnected"));
-        }
 
         match tokio::time::timeout(std::time::Duration::from_secs(20), resp_rx).await {
             Ok(Ok(resp)) => {
