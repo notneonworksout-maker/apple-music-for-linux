@@ -1,7 +1,7 @@
-use am_core::ipc::{daemon_socket_path, RpcRequest, RpcResponse};
+use am_core::ipc::{daemon_socket_path, RpcRequest, read_rpc_response};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -19,9 +19,7 @@ fn rpc(method: &str, params: Value) -> Result<Value> {
     stream.flush()?;
 
     let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line)?;
-    let resp: RpcResponse = serde_json::from_str(resp_line.trim())?;
+    let resp = read_rpc_response(&mut reader, 1)?;
     if let Some(err) = resp.error {
         return Err(anyhow!("RPC error ({}): {}", err.code, err.message));
     }

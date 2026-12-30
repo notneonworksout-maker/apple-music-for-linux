@@ -1,7 +1,7 @@
-use am_core::ipc::{daemon_socket_path, LiveTrackState, RpcRequest, RpcResponse};
+use am_core::ipc::{daemon_socket_path, LiveTrackState, RpcRequest, read_rpc_response};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -34,9 +34,7 @@ pub fn rpc_call(method: &str, params: Value) -> Result<Value> {
     stream.flush()?;
 
     let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line)?;
-    let resp: RpcResponse = serde_json::from_str(resp_line.trim())?;
+    let resp = read_rpc_response(&mut reader, 1)?;
     if let Some(err) = resp.error {
         return Err(anyhow!("{}", err.message));
     }
@@ -55,9 +53,9 @@ pub fn spawn_event_listener() -> mpsc::Receiver<DaemonEvent> {
                 let _ = stream.flush();
             }
 
-            let reader = BufReader::new(stream);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else { break };
+            let mut reader = BufReader::new(stream);
+            loop {
+                let Ok(Some(line)) = am_core::ipc::read_bounded_line(&mut reader, am_core::ipc::MAX_RPC_REPLY_BYTES) else { break };
                 let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
                     continue;
                 };

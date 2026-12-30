@@ -129,3 +129,61 @@ impl RpcResponse {
         }
     }
 }
+
+/// The daemon caps provider input at 4 MiB; leave a small envelope allowance
+/// for re-encoded RPC results while bounding client-side allocations.
+pub const MAX_RPC_REPLY_BYTES: usize = 4 * 1024 * 1024 + 4096;
+
+/// Read one complete newline-framed message without unbounded growth.
+pub fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> anyhow::Result<Option<String>> {
+    use std::io::{BufRead, Read};
+    let mut bytes = Vec::new();
+    reader.take(limit.saturating_add(1) as u64).read_until(b'\n', &mut bytes)?;
+    if bytes.is_empty() { return Ok(None); }
+    if bytes.last() != Some(&b'\n') || bytes.len() > limit.saturating_add(1) {
+        anyhow::bail!("Incomplete or oversized RPC frame");
+    }
+    bytes.pop();
+    Ok(Some(String::from_utf8(bytes)?))
+}
+
+pub fn read_rpc_response<R: std::io::BufRead>(
+    reader: &mut R,
+    expected_id: u64,
+) -> anyhow::Result<RpcResponse> {
+    let line = read_bounded_line(reader, MAX_RPC_REPLY_BYTES)?
+        .ok_or_else(|| anyhow::anyhow!("RPC connection closed without response"))?;
+    let response: RpcResponse = serde_json::from_str(&line)?;
+    if response.jsonrpc != "2.0" || response.id.as_u64() != Some(expected_id) {
+        anyhow::bail!("RPC reply ID or protocol version mismatch");
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    #[test]
+    fn bounded_sync_reader_preserves_next_frame_and_rejects_bad_data() {
+        let mut reader=std::io::BufReader::with_capacity(2,&b"abcd\nnext\n"[..]);
+        assert_eq!(read_bounded_line(&mut reader,4).unwrap().as_deref(),Some("abcd"));
+        assert_eq!(read_bounded_line(&mut reader,4).unwrap().as_deref(),Some("next"));
+        assert!(read_bounded_line(&mut reader,4).unwrap().is_none());
+        for data in [&b"12345\n"[..],&b"abc"[..],&b"\xff\n"[..]] {
+            assert!(read_bounded_line(&mut std::io::BufReader::new(data),4).is_err());
+        }
+    }
+    #[test]
+    fn rpc_replies_require_matching_id_and_protocol() {
+        for (data,accepted) in [
+            (&b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}\n"[..],true),
+            (&b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":true}\n"[..],false),
+            (&b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":true}\n"[..],false),
+        ]{
+            assert_eq!(read_rpc_response(&mut std::io::BufReader::new(data),1).is_ok(),accepted);
+        }
+    }
+}
