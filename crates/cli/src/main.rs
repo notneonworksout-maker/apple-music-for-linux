@@ -34,6 +34,7 @@ USAGE:
   amctl play | pause | toggle | stop | next | prev
   amctl vol <0..100 | +10 | -10>
   amctl browser open | list | status | clear
+  amctl lumen check | status | history
   amctl browser select <exact-player-name> --confirm
   amctl login | logout  (optional authorized MusicKit mode only)
   amctl search "<query>" [--play]
@@ -55,6 +56,18 @@ fn main() -> Result<()> {
     }
 
     match args[0].as_str() {
+        "lumen" => match args.get(1).map(String::as_str){
+            Some("check")=>{
+                let d=rpc("lumen.describe",json!({}))?;
+                if d["contract"]!="lumen.frontend"||d["version"]!=1||d["methods"]["guarded_control"]!="lumen.control"||d["methods"]["guarded_clear"]!="lumen.clear"||d["methods"]["local_history"]!="lumen.history"{
+                    return Err(anyhow!("Active daemon is not compatible with this Lumen preview"));
+                }
+                println!("Lumen backend ready");
+            }
+            Some("status")=>println!("{}",serde_json::to_string_pretty(&rpc("lumen.status",json!({}))?)?),
+            Some("history")=>println!("{}",serde_json::to_string_pretty(&rpc("lumen.history",json!({"limit":20}))?)?),
+            _=>return Err(anyhow!("Use lumen check, status or history")),
+        },
         "browser" => {
             match args.get(1).map(String::as_str) {
                 Some("open") => {

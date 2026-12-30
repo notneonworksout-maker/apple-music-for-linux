@@ -1,4 +1,4 @@
-# Apple Music for Linux
+# Lumen Music for Linux
 
 Native Rust + GTK4 / libadwaita desktop client under reliability recovery.
 
@@ -47,6 +47,23 @@ apple-music-ui --snapshot-lumen=profile.png --snapshot-profile
 ```
 
 These snapshots use the same Cairo renderer as the GTK drawing widget, without opening a display or connecting to Apple. They prove the compiled layout renders, not authenticated playback, live GTK interaction or the 200 MB total PSS target. The account panel only stores a local nickname and motion preference; actual Apple account management opens the official website. No paid Apple developer account is required.
+
+## Precompiled GNOME preview
+
+The preview package includes three release binaries, an original Lumen icon and
+a checksummed installer. It installs only under the user's data directory,
+keeps previous releases and desktop entries for rollback, and neither starts
+the app nor changes settings, history, packages or GNOME extensions. The app
+menu entry is **Lumen Music**. After opening the candidate, use Apple Sign In,
+authenticate only in the official web browser, select active media session in
+the Lumen profile, and confirm it. Live service compatibility remains to be
+validated; if an incompatible old daemon is running, close it normally first.
+
+The archive has Wave, Shelf and Terminal views and reference-only search.
+The cassette workshop saves local labels independent of Apple playlists.
+Listening history displays locally observed, verified browser progress,
+not fabricated play counts or scrobbled activity. See
+[product architecture and limitations](docs/PRODUCT-ARCHITECTURE.md).
 
 ## Verify and measure
 

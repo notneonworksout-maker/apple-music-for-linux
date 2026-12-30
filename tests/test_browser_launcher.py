@@ -17,7 +17,7 @@ class BrowserLauncherTest(unittest.TestCase):
                 "amctl": """#!/bin/sh
 s=$(cat "$FIXTURE/state")
 case "$1 $2" in
-  "browser status") [ "$s" = browser ];;
+  "lumen check") [ "$s" = browser ];;
   "status --json") [ "$s" != missing ];;
   *) exit 2;;
 esac
@@ -52,4 +52,10 @@ printf 'ui %s\n' "$*" >> "$FIXTURE/invoked"
         result, calls = self.run_launcher("provider")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Another Apple Music daemon mode", result.stderr)
+        self.assertEqual(calls, "")
+
+    def test_older_browser_daemon_is_not_reused_or_killed(self):
+        result, calls = self.run_launcher("old")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("older build", result.stderr)
         self.assertEqual(calls, "")

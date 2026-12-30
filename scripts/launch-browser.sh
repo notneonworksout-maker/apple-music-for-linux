@@ -2,7 +2,7 @@
 # Default no-developer-account launcher. No process-table guessing or killing
 # another daemon; the real daemon uses its own exclusive instance lock.
 set -euo pipefail
-bin_dir="${AMFL_BIN_DIR:-$HOME/.local/bin}"
+bin_dir="${AMFL_BIN_DIR:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
 cli="$bin_dir/amctl"
 daemon="$bin_dir/apple-music-daemon"
 ui="$bin_dir/apple-music-ui"
@@ -12,10 +12,16 @@ for path in "$cli" "$daemon" "$ui"; do
         exit 1
     fi
 done
-probe() { "$cli" browser status >/dev/null 2>&1; }
+probe() { "$cli" lumen check >/dev/null 2>&1; }
+report() {
+    printf '%s\n' "$1" >&2
+    if command -v notify-send >/dev/null 2>&1 && [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+        notify-send "Lumen Music" "$1" || true
+    fi
+}
 if ! probe; then
     if "$cli" status --json >/dev/null 2>&1; then
-        echo "Another Apple Music daemon mode is active. Close it normally before starting browser control." >&2
+        report "Another Apple Music daemon mode or older build is active. Close it normally before starting Lumen."
         exit 1
     fi
     log=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/amfl-daemon.XXXXXX.log")
@@ -32,7 +38,7 @@ if ! probe; then
         sleep 0.1
     done
     if [[ "$ready" != true ]]; then
-        printf 'Browser control daemon did not become ready. See %s\n' "$log" >&2
+        report "Browser control daemon did not become ready. See $log"
         exit 1
     fi
 fi

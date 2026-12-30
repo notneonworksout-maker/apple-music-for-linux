@@ -9,7 +9,7 @@ TUI_SRC="$ROOT_DIR/target/release/am-tui"
 
 mkdir -p "$HOME/.local/bin" \
          "$HOME/.local/share/applications" \
-         "$HOME/.local/share/icons/hicolor/512x512/apps" \
+         "$HOME/.local/share/icons/hicolor/512x512/apps" "$HOME/.local/share/icons/hicolor/scalable/apps" \
          "$HOME/.config/apple-music-for-linux/themes" \
          "$HOME/.local/share/gnome-shell/extensions/apple-music-topbar@apple-music-for-linux.local"
 
@@ -30,6 +30,8 @@ cp "$ROOT_DIR/assets/icons/apple-music-for-linux.png" \
    "$HOME/.local/share/icons/hicolor/512x512/apps/com.applemusic.Linux.png"
 cp "$ROOT_DIR/assets/icons/apple-music-for-linux.png" \
    "$HOME/.local/share/icons/hicolor/512x512/apps/apple-music-for-linux.png"
+
+cp "$ROOT_DIR/assets/lumen-music.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/lumen-music.svg"
 
 sed "s|^Exec=apple-music-|Exec=$HOME/.local/bin/apple-music-|g" \
     "$ROOT_DIR/assets/com.applemusic.Linux.desktop" \
