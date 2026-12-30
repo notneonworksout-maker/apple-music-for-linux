@@ -43,8 +43,8 @@ class RpcRouter {
     if (!this.isCurrent(connection)) return false;
     const hasId = message.id !== undefined && message.id !== null;
     if (!hasId) {
-      publish(message);
-      return true;
+      try { publish(message); return true; }
+      catch (_) { return false; }
     }
     const now = this.now();
     for (const [id, pending] of this.pending) {

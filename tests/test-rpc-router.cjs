@@ -50,6 +50,7 @@ test('notifications preserve original payload and do not consume capacity', () =
   const msg = { jsonrpc:'2.0', method:'synthetic.notice' };
   r.begin(a); assert.equal(r.forward(a, msg, x => forwards.push(x)), true);
   assert.deepEqual(forwards, [msg]); assert.equal(r.pending.size, 0);
+  assert.equal(r.forward(a, msg, () => {throw Error('renderer gone');}), false);
   r.retire(a); assert.equal(r.forward(a, msg, x => forwards.push(x)), false);
 });
 
