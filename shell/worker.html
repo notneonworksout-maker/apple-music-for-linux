@@ -178,6 +178,7 @@
   function applyDspParams(cfg) {
     if (!cfg) return;
     Object.assign(dspState, cfg);
+    syncFftLoop();
     if (!audioCtx || !preampGain) return;
 
     const now = audioCtx.currentTime;
@@ -221,12 +222,23 @@
     return bars;
   }
 
-  function startFftLoop() {
-    if (fftTimer) return;
+  function syncFftLoop() {
+    const active = Boolean(dspState.fft_enabled && music && music.isPlaying && analyser);
+    if (!active) {
+      if (fftTimer !== null) {
+        clearInterval(fftTimer);
+        fftTimer = null;
+      }
+      return;
+    }
+    if (fftTimer !== null) return;
     fftTimer = setInterval(() => {
-      if (!dspState.fft_enabled || !music || !music.isPlaying || !analyser) return;
+      if (!dspState.fft_enabled || !music || !music.isPlaying || !analyser) {
+        syncFftLoop();
+        return;
+      }
       emit('event.fft', { bars: sampleFftBars(24) });
-    }, 50); // 20 Hz smooth visualizer stream
+    }, 50); // Preserve the 20 Hz visualizer only while it is active.
   }
 
   // Automatically intercept MusicKit's dynamically created <audio> element
@@ -314,13 +326,13 @@
   }
 
   function emitTrackState() {
+    syncFftLoop();
     if (!music) return;
     emit('event.track_state', mapPlaybackState(music));
   }
 
   async function initMusicKit() {
     ensureAudioGraph();
-    startFftLoop();
 
     const boot = await bridge.getBootstrapConfig();
     if (!window.MusicKit) {
@@ -369,6 +381,8 @@
 
     if (stateTimer) clearInterval(stateTimer);
     stateTimer = setInterval(() => {
+      // Recover if a playback event was missed without an additional idle timer.
+      syncFftLoop();
       if (music && music.isPlaying) {
         emitTrackState();
         tickSmartCrossfade();
