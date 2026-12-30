@@ -764,7 +764,7 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
     let (client_closed, mut closed_rx) = watch::channel(false);
     let writer_closed = client_closed.clone();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         loop {
             let item = tokio::select! {
                 biased;
@@ -793,13 +793,18 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
 
     let mut sub_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lines = BufReader::new(read_half);
+    let mut clean_eof = false;
 
     loop {
         if *closed_rx.borrow() { break; }
         let line = tokio::select! {
             biased;
             _ = closed_rx.changed() => break,
-            value = framing::read_frame(&mut lines, framing::CLIENT_FRAME_LIMIT) => match value { Ok(Some(line)) => line, _ => break }
+            value = framing::read_frame(&mut lines, framing::CLIENT_FRAME_LIMIT) => match value {
+                Ok(Some(line)) => line,
+                Ok(None) => { clean_eof = true; break; }
+                Err(_) => break,
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1152,8 +1157,24 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
 
     if let Some(handle) = sub_task {
         handle.abort();
+        let _ = handle.await;
     }
-    writer.abort();
+    // A peer may half-close its request stream but still expect replies.
+    // Stop producers first, close the queues, and drain already accepted
+    // control messages. Malformed input, failed writes and a stalled peer
+    // still terminate promptly with an overall bounded drain time.
+    drop(tx);
+    drop(track_tx);
+    drop(fft_tx);
+    if clean_eof && !*closed_rx.borrow() {
+        if tokio::time::timeout(WRITE_GRACE, &mut writer).await.is_err() {
+            writer.abort();
+            let _ = writer.await;
+        }
+    } else {
+        writer.abort();
+        let _ = writer.await;
+    }
 }
 
 fn find_worker_paths() -> Option<(PathBuf, PathBuf)> {
@@ -1619,6 +1640,26 @@ mod stream_tests {
         assert_eq!(*mock.actions.lock().unwrap(),vec!["playback.next"]);
         drop(peer);
         tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_half_close_drains_all_queued_response_frames() {
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        for _ in 0..50 {
+            let (daemon,client)=UnixStream::pair().unwrap();
+            let handler=tokio::spawn(handle_client_stream(daemon,state.clone()));
+            let mut peer=Peer::new(client);
+            for id in 1..=3 {
+                peer.send(json!({"jsonrpc":"2.0","id":id,"method":"browser.status"})).await;
+            }
+            peer.write.shutdown().await.unwrap();
+            for id in 1..=3 {
+                let result=peer.response(id).await;
+                assert_eq!(result["result"]["backend"],"official_browser");
+            }
+            assert!(tokio::time::timeout(Duration::from_secs(2),peer.lines.next_line()).await.unwrap().unwrap().is_none());
+            tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+        }
     }
 
 }
