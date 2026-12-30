@@ -1,6 +1,6 @@
 # Design exploration: Listening Room
 
-**Status:** Concept only. No UI redesign is being integrated until playback and memory qualification.
+**Status:** Archived exploration, rejected by the project owner on December 30. The owner will direct UI design. Do not implement this proposal. Backend qualification and a stock, functional validation surface come first.
 
 A native desktop music client should not simply reproduce an existing streaming site's layout. The aesthetic direction is a small independent record store and an editorial music journal, with a calm desktop interface.
 
