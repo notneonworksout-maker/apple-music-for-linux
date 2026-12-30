@@ -50,9 +50,12 @@ impl DaemonState {
         themes.load_spicetify_dir(&AppConfig::themes_dir());
         themes.select_by_name(&config.active_theme);
         themes.select_font(&config.active_font);
-        let (events_tx, _) = broadcast::channel(128);
         let history_db = PlayHistoryDb::open().ok();
+        Self::from_parts(config, themes, history_db)
+    }
 
+    fn from_parts(config: AppConfig, themes: ThemeManager, history_db: Option<PlayHistoryDb>) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(128);
         Arc::new(Self {
             track: RwLock::new(LiveTrackState::default()),
             authorized: RwLock::new(false),
@@ -1084,4 +1087,118 @@ async fn main() -> Result<()> {
     // Owned socket leases clean up only matching inodes; the instance lock
     // remains held until both leases have been dropped.
     Ok(())
+}
+
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use tokio::io::Lines;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+    use std::time::Duration;
+
+    fn state() -> Arc<DaemonState> {
+        // Real stream handlers with no filesystem config, D-Bus, account,
+        // playback, history database or network dependencies.
+        DaemonState::from_parts(AppConfig::default(), ThemeManager::default(), None)
+    }
+
+    struct Peer {
+        lines: Lines<BufReader<OwnedReadHalf>>,
+        write: OwnedWriteHalf,
+    }
+    impl Peer {
+        fn new(stream: UnixStream) -> Self {
+            let (read, write) = stream.into_split();
+            Self { lines: BufReader::new(read).lines(), write }
+        }
+        async fn send(&mut self, value: Value) {
+            self.write.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        }
+        async fn next(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(2), self.lines.next_line())
+                .await.expect("timely synthetic IPC").unwrap().expect("message");
+            serde_json::from_str(&line).unwrap()
+        }
+        async fn response(&mut self, id: u64) -> Value {
+            loop {
+                let value = self.next().await;
+                if value.get("id").and_then(Value::as_u64) == Some(id) && value.get("method").is_none() {
+                    return value;
+                }
+            }
+        }
+        async fn method(&mut self, name: &str) -> Value {
+            loop {
+                let value = self.next().await;
+                if value.get("method").and_then(Value::as_str) == Some(name) { return value; }
+            }
+        }
+    }
+
+    async fn wait_phase(state: &DaemonState, phase: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if state.backend.read().unwrap().label() == phase { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("backend phase transition");
+    }
+
+    #[tokio::test]
+    async fn real_anonymous_unix_streams_readiness_and_disconnect() {
+        let state = state();
+        let (daemon_worker, worker_peer) = UnixStream::pair().unwrap();
+        let (daemon_client, client_peer) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn(handle_worker_stream(daemon_worker, state.clone()));
+        let client_handler = tokio::spawn(handle_client_stream(daemon_client, state.clone()));
+        let mut worker = Peer::new(worker_peer);
+        let mut client = Peer::new(client_peer);
+        wait_phase(&state, "initializing").await;
+        client.send(json!({"jsonrpc":"2.0","id":1,"method":"daemon.status"})).await;
+        let status = client.response(1).await;
+        assert_eq!(status["result"]["worker_connected"], true);
+        assert_eq!(status["result"]["backend_status"], "initializing");
+        client.send(json!({"jsonrpc":"2.0","id":2,"method":"playback.toggle"})).await;
+        assert!(client.response(2).await.get("error").is_some());
+        worker.send(json!({"jsonrpc":"2.0","method":"event.ready","params":{"authorized":true,"storefront":"in"}})).await;
+        wait_phase(&state, "ready").await;
+        client.send(json!({"jsonrpc":"2.0","id":3,"method":"playback.toggle"})).await;
+        let req = worker.method("playback.toggle").await;
+        worker.send(json!({"jsonrpc":"2.0","id":req["id"],"result":{"status":"Playing"}})).await;
+        assert_eq!(client.response(3).await["result"]["status"], "Playing");
+
+        client.send(json!({"jsonrpc":"2.0","id":4,"method":"playback.toggle"})).await;
+        let _ = worker.method("playback.toggle").await;
+        drop(worker);
+        tokio::time::timeout(Duration::from_secs(2), handler).await.unwrap().unwrap();
+        assert!(client.response(4).await.get("error").is_some());
+        client.send(json!({"jsonrpc":"2.0","id":5,"method":"daemon.status"})).await;
+        let status = client.response(5).await;
+        assert_eq!(status["result"]["worker_connected"], false);
+        assert_eq!(status["result"]["backend_status"], "disconnected");
+        assert_eq!(status["result"]["authorized"], false);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), client_handler).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_worker_is_rejected_without_retiring_first() {
+        let state = state();
+        let (a, peer_a) = UnixStream::pair().unwrap();
+        let first = tokio::spawn(handle_worker_stream(a, state.clone()));
+        let mut peer_a = Peer::new(peer_a);
+        wait_phase(&state, "initializing").await;
+        let (b, peer_b) = UnixStream::pair().unwrap();
+        let second = tokio::spawn(handle_worker_stream(b, state.clone()));
+        tokio::time::timeout(Duration::from_secs(2), second).await.unwrap().unwrap();
+        drop(peer_b);
+        assert!(state.is_worker_connected().await);
+        peer_a.send(json!({"jsonrpc":"2.0","method":"event.backend_state","params":{"state":"failed","reason":"missing token"}})).await;
+        wait_phase(&state, "failed").await;
+        assert!(state.call_worker("playback.toggle", json!({})).await.unwrap_err().to_string().contains("missing token"));
+        drop(peer_a);
+        tokio::time::timeout(Duration::from_secs(2), first).await.unwrap().unwrap();
+        assert!(!state.is_worker_connected().await);
+    }
 }
