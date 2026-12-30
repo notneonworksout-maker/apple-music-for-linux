@@ -114,9 +114,14 @@ pub(crate) struct BrowserPlayer {
 }
 
 impl BrowserPlayer {
-    pub(crate) async fn select(name: &str, confirmed: bool) -> Result<Self> {
+    pub(crate) fn validate_selection(name: &str, confirmed: bool) -> Result<()> {
         if !confirmed { bail!("Explicitly confirm the chosen browser is playing Apple Music"); }
         if !browser_name(name) { bail!("Choose an exact browser MPRIS name from browser.list"); }
+        Ok(())
+    }
+
+    pub(crate) async fn select(name: &str, confirmed: bool) -> Result<Self> {
+        Self::validate_selection(name,confirmed)?;
         let conn = Connection::session().await?;
         Self::select_on_connection(conn,name).await
     }

@@ -26,7 +26,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 #[cfg(test)]
 use tokio::io::AsyncBufReadExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Semaphore};
 use backend::BackendStatus;
 use browser_backend::{BrowserControl, BrowserPlayer};
 use instance::{InstanceLock, SocketLease};
@@ -41,10 +41,24 @@ impl BackendMode {
     }
 }
 
-#[derive(Default)]
 struct BrowserSelection {
     generation: u64,
     player: Option<Arc<dyn BrowserControl>>,
+    selecting: bool,
+    // Each generation has its own RAII I/O permit. A superseded read
+    // cannot block the new session, and cancellation releases the permit.
+    io: Arc<Semaphore>,
+}
+impl Default for BrowserSelection {
+    fn default() -> Self {
+        Self { generation: 0, player: None, selecting: false, io: Arc::new(Semaphore::new(1)) }
+    }
+}
+impl BrowserSelection {
+    fn next_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.io = Arc::new(Semaphore::new(1));
+    }
 }
 
 struct DaemonState {
@@ -116,7 +130,12 @@ impl DaemonState {
             // command when the old lock is finally released.
             let browser = self.browser.try_lock()
                 .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
+            if browser.selecting { return Err(anyhow!("Browser selection in progress")); }
             let selected = browser.player.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
+            let _permit = browser.io.clone().try_acquire_owned()
+                .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
+            // Hold the selection guard while dispatching a side-effecting
+            // command. A completed clear may never precede an old command.
             return tokio::time::timeout(std::time::Duration::from_secs(4),
                 selected.command(method, params)).await.map_err(|_| anyhow!("Browser media control timed out"))?;
         }
@@ -133,78 +152,134 @@ impl DaemonState {
         }
     }
 
-    async fn browser_status(&self) -> Value {
-        // Status pollers must not form a backlog of four-second D-Bus
-        // operations. Busy is transient, not a backend disconnect or a
-        // reason to overwrite the last known track.
-        let Ok(browser) = self.browser.try_lock() else {
-            return json!({"backend":"official_browser","busy":true,
-                "error":"Browser session busy; retry status","authorization":"browser_managed"});
-        };
-        self.browser_status_locked(&browser).await
+    fn busy_browser_status() -> Value {
+        json!({"backend":"official_browser","busy":true,
+            "error":"Browser session busy; retry status","authorization":"browser_managed"})
     }
 
-    async fn browser_status_locked(&self, browser: &BrowserSelection) -> Value {
-        let Some(player) = browser.player.as_ref() else {
-            return json!({"selected":null,"backend":"official_browser","authorization":"browser_managed"});
+    async fn browser_status(&self) -> Value {
+        // Clone a pinned player and per-generation permit, then perform the
+        // read outside the selection lock. Clear/reselect remain responsive.
+        let (generation, player, _permit) = {
+            let Ok(browser) = self.browser.try_lock() else { return Self::busy_browser_status() };
+            if browser.selecting {
+                return json!({"selected":null,"backend":"official_browser","selecting":true,
+                    "can_control":false,"error":"Browser selection in progress","authorization":"browser_managed"});
+            }
+            let Some(player) = browser.player.clone() else {
+                let reason = self.backend.read().ok().and_then(|b| b.error().map(str::to_owned));
+                let mut status = json!({"selected":null,"backend":"official_browser",
+                    "can_control":false,"authorization":"browser_managed"});
+                if let Some(reason)=reason { status["error"]=json!(reason); }
+                return status;
+            };
+            let Ok(permit) = browser.io.clone().try_acquire_owned() else { return Self::busy_browser_status() };
+            (browser.generation,player,permit)
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(4), player.status()).await {
-            Ok(Ok(snapshot)) => {
-                let other = snapshot.get("source_other").and_then(Value::as_bool).unwrap_or(false);
-                let controllable = snapshot.get("can_control").and_then(Value::as_bool).unwrap_or(false);
-                if let Ok(mut backend) = self.backend.write() {
-                    *backend = if other { BackendStatus::Failed("Selected browser reports a different media page".into()) }
-                        else if !controllable { BackendStatus::Failed("Selected browser does not allow media control".into()) }
-                        else { BackendStatus::Ready };
-                }
-                if !other {
-                    if let Some(track) = snapshot.get("track").cloned().and_then(|v| serde_json::from_value::<LiveTrackState>(v).ok()) {
-                        if let Ok(mut old) = self.track.write() { *old = track.clone(); }
-                        self.broadcast_event("event.track_state", json!(track));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), player.status()).await;
+        let browser = self.browser.lock().await;
+        if browser.generation != generation {
+            return json!({"backend":"official_browser","stale":true,"can_control":false,
+                "error":"Browser selection changed; refresh status","authorization":"browser_managed"});
+        }
+        match result {
+            Ok(Ok(mut snapshot)) => {
+                match Self::verified_browser_track(&snapshot) {
+                    Ok(track) => self.publish_browser_track(track),
+                    Err(e) => {
+                        let reason=e.to_string();
+                        if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason.clone());}
+                        self.reset_browser_track();
+                        snapshot["track"]=Value::Null;
+                        snapshot["can_control"]=json!(false);
+                        snapshot["error"]=json!(reason);
                     }
-                } else {
-                    self.reset_browser_track();
                 }
                 snapshot
             }
             result => {
-                let reason = match result { Ok(Err(e)) => e.to_string(), _ => "Browser status timed out".into() };
-                if let Ok(mut backend) = self.backend.write() { *backend = BackendStatus::Failed(reason.clone()); }
+                let reason=match result { Ok(Err(e))=>e.to_string(), _=>"Browser status timed out".into() };
+                if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason.clone());}
                 self.reset_browser_track();
-                json!({"backend":"official_browser","error":reason,"authorization":"browser_managed"})
+                json!({"backend":"official_browser","error":reason,"can_control":false,"authorization":"browser_managed"})
             }
         }
     }
 
+    fn verified_browser_track(snapshot:&Value)->Result<LiveTrackState> {
+        if let Some(error)=snapshot.get("error").and_then(Value::as_str){return Err(anyhow!("{error}"));}
+        if snapshot.get("source_other").and_then(Value::as_bool) != Some(false){
+            return Err(anyhow!("Selected browser reports another media page or invalid source status"));
+        }
+        if snapshot.get("can_control").and_then(Value::as_bool) != Some(true){
+            return Err(anyhow!("Selected browser does not allow media control"));
+        }
+        let track=snapshot.get("track").cloned().and_then(|v|serde_json::from_value::<LiveTrackState>(v).ok())
+            .ok_or_else(||anyhow!("Selected browser returned invalid track state"))?;
+        if !matches!(track.status.as_str(),"Playing"|"Paused"|"Stopped"){
+            return Err(anyhow!("Selected browser returned invalid playback status"));
+        }
+        Ok(track)
+    }
+
+    fn publish_browser_track(&self, track:LiveTrackState) {
+        if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Ready;}
+        if let Ok(mut old)=self.track.write(){*old=track.clone();}
+        self.broadcast_event("event.track_state",json!(track));
+    }
+
     fn reset_browser_track(&self) {
-        if let Ok(mut track) = self.track.write() {
-            *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
+        if let Ok(mut track)=self.track.write(){
+            *track=LiveTrackState{status:"Stopped".into(),..Default::default()};
         }
         self.clear_live_snapshots();
     }
 
-    async fn select_browser_with<F>(&self, future: F) -> Result<Value>
-    where F: std::future::Future<Output=Result<Arc<dyn BrowserControl>>> {
-        let generation = {
-            let mut browser = self.browser.lock().await;
-            browser.generation = browser.generation.wrapping_add(1);
+    async fn select_browser_with<F>(&self,future:F)->Result<Value>
+    where F:std::future::Future<Output=Result<Arc<dyn BrowserControl>>> {
+        let generation={
+            let mut browser=self.browser.lock().await;
+            browser.next_generation();
+            // Explicit change of selection revokes the previous target.
+            // No control can reach it while the new candidate is resolving.
+            browser.player=None;
+            browser.selecting=true;
+            if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Initializing;}
+            self.reset_browser_track();
             browser.generation
         };
-        let player = tokio::time::timeout(std::time::Duration::from_secs(4), future)
-            .await.map_err(|_| anyhow!("Browser selection timed out"))??;
-        let mut browser = self.browser.lock().await;
-        if browser.generation != generation {
+        // Include both discovery and readiness validation in one deadline.
+        let result=tokio::time::timeout(std::time::Duration::from_secs(4),async {
+            let player=future.await?;
+            let snapshot=player.status().await?;
+            let track=Self::verified_browser_track(&snapshot)?;
+            Ok::<_,anyhow::Error>((player,snapshot,track))
+        }).await.map_err(|_|anyhow!("Browser selection timed out")).and_then(|v|v);
+        let mut browser=self.browser.lock().await;
+        if browser.generation!=generation {
             return Err(anyhow!("Browser selection superseded by a newer request"));
         }
-        browser.player = Some(player);
-        Ok(self.browser_status_locked(&browser).await)
+        browser.selecting=false;
+        match result {
+            Ok((player,snapshot,track))=>{
+                browser.player=Some(player);
+                self.publish_browser_track(track);
+                Ok(snapshot)
+            }
+            Err(error)=>{
+                browser.player=None;
+                if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(error.to_string());}
+                Err(error)
+            }
+        }
     }
 
     async fn clear_browser(&self) {
-        let mut browser = self.browser.lock().await;
-        browser.generation = browser.generation.wrapping_add(1);
-        browser.player = None;
-        if let Ok(mut backend) = self.backend.write() { *backend = BackendStatus::Disconnected; }
+        let mut browser=self.browser.lock().await;
+        browser.next_generation();
+        browser.player=None;
+        browser.selecting=false;
+        if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Disconnected;}
         self.reset_browser_track();
     }
 
@@ -840,12 +915,15 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
             "browser.select" if state.mode == BackendMode::Browser => {
                 let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
                 let confirmed = req.params.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
-                match state.select_browser_with(async {
-                    let player = BrowserPlayer::select(name, confirmed).await?;
-                    Ok(Arc::new(player) as Arc<dyn BrowserControl>)
-                }).await {
-                    Ok(snapshot) => RpcResponse::ok(id,snapshot),
-                    Err(e) => RpcResponse::err(id,-32000,e.to_string()),
+                match BrowserPlayer::validate_selection(name,confirmed) {
+                    Err(e)=>RpcResponse::err(id,-32602,e.to_string()),
+                    Ok(())=>match state.select_browser_with(async {
+                        let player=BrowserPlayer::select(name,confirmed).await?;
+                        Ok(Arc::new(player) as Arc<dyn BrowserControl>)
+                    }).await {
+                        Ok(snapshot)=>RpcResponse::ok(id,snapshot),
+                        Err(e)=>RpcResponse::err(id,-32000,e.to_string()),
+                    }
                 }
             }
             "browser.status" if state.mode == BackendMode::Browser => {
@@ -1689,6 +1767,95 @@ mod stream_tests {
         assert!(!state.is_worker_connected().await);
         drop(peer);
         tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+    }
+
+    struct InvalidBrowser {
+        mode: &'static str,
+    }
+    impl BrowserControl for InvalidBrowser {
+        fn status(&self) -> browser_backend::BrowserFuture<'_> {
+            Box::pin(async move {
+                match self.mode {
+                    "error" => Err(anyhow!("Synthetic status query failed")),
+                    "other" => Ok(json!({"source_other":true,"can_control":false,"track":null})),
+                    "uncontrollable" => Ok(json!({"source_other":false,"can_control":false,"track":LiveTrackState::default()})),
+                    _ => Ok(json!({"source_other":false,"can_control":true,"track":"malformed"})),
+                }
+            })
+        }
+        fn command<'a>(&'a self,_:&'a str,_:Value)->browser_backend::BrowserFuture<'a>{
+            Box::pin(async {panic!("invalid browser must never receive commands")})
+        }
+    }
+    #[tokio::test]
+    async fn browser_selection_rejects_failed_or_uncontrollable_initial_status() {
+        for mode in ["error","other","uncontrollable","malformed"] {
+            let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+            let result=state.select_browser_with(async {Ok(Arc::new(InvalidBrowser{mode}) as Arc<dyn BrowserControl>)}).await;
+            assert!(result.is_err(),"{mode} must not be reported as a successful selection");
+            assert!(state.browser.lock().await.player.is_none());
+            assert!(state.call_worker("playback.next",json!({})).await.is_err());
+            assert_eq!(state.backend.read().unwrap().label(),"failed");
+        }
+    }
+    #[tokio::test]
+    async fn pending_browser_selection_blocks_controls_to_previous_owner() {
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let old=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        state.browser.lock().await.player=Some(old.clone());
+        let fresh=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        let new=fresh.clone();
+        let (begun,started)=tokio::sync::oneshot::channel::<()>();
+        let (resume,wait)=tokio::sync::oneshot::channel::<()>();
+        let st=state.clone();
+        let select=tokio::spawn(async move {
+            st.select_browser_with(async {
+                begun.send(()).unwrap(); wait.await.unwrap();
+                Ok(new as Arc<dyn BrowserControl>)
+            }).await
+        });
+        started.await.unwrap();
+        assert!(state.call_worker("playback.next",json!({})).await.is_err());
+        assert!(old.actions.lock().unwrap().is_empty());
+        assert_eq!(state.browser_status().await["selecting"],true);
+        resume.send(()).unwrap();
+        select.await.unwrap().unwrap();
+        state.call_worker("playback.next",json!({})).await.unwrap();
+        assert_eq!(*fresh.actions.lock().unwrap(),vec!["playback.next"]);
+    }
+
+    struct DelayedStatusBrowser {
+        started: Arc<tokio::sync::Notify>,
+        resume: Arc<tokio::sync::Notify>,
+    }
+    impl BrowserControl for DelayedStatusBrowser {
+        fn status(&self)->browser_backend::BrowserFuture<'_>{
+            Box::pin(async {
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(json!({"source_confirmed":true,"source_other":false,"can_control":true,
+                    "track":LiveTrackState{title:"Stale track".into(),status:"Playing".into(),..Default::default()}}))
+            })
+        }
+        fn command<'a>(&'a self,_:&'a str,_:Value)->browser_backend::BrowserFuture<'a>{
+            Box::pin(async {panic!("stale browser must not receive commands")})
+        }
+    }
+    #[tokio::test]
+    async fn browser_clear_does_not_wait_for_stalled_status_and_discards_old_snapshot() {
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let started=Arc::new(tokio::sync::Notify::new());
+        let resume=Arc::new(tokio::sync::Notify::new());
+        state.browser.lock().await.player=Some(Arc::new(DelayedStatusBrowser{started:started.clone(),resume:resume.clone()}));
+        let st=state.clone();
+        let status=tokio::spawn(async move {st.browser_status().await});
+        started.notified().await;
+        tokio::time::timeout(Duration::from_millis(200),state.clear_browser()).await
+            .expect("clear must not wait for a stalled status RPC");
+        resume.notify_one();
+        assert_ne!(status.await.unwrap()["track"]["title"],"Stale track");
+        assert_eq!(state.backend.read().unwrap().label(),"disconnected");
+        assert_eq!(state.track.read().unwrap().title,"");
     }
 
 }
