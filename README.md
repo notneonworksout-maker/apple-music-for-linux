@@ -6,7 +6,7 @@ Native Rust + GTK4 / libadwaita desktop client under reliability recovery.
 
 The resource target is 120–200 MB total measured steady-state PSS, including daemon, GTK, browser/playback engine and all identified children. The target has not been met or measured end-to-end yet. An offline diagnostic of the Rust daemon alone is approximately 6 MiB PSS; this excludes GTK, browser and playback.
 
-The owner will direct visual design after functionality is qualified. A small stock GTK controller is provided only to validate real operations. The earlier UI and experimental authorized-provider integration are preserved, but their advanced features are not claimed in default browser mode.
+The independent Lumen native design is integrated separately on the feature/lumen-v4-native branch. This recovery branch retains the stock GTK controller to validate real operations, and exposes the versioned guarded Lumen RPC contract and local-only verified listening observations. The earlier UI and experimental authorized-provider integration are preserved, but their advanced features are not claimed in default browser mode.
 
 ## Build the browser-control candidate (Fedora / Linux)
 
