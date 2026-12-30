@@ -18,7 +18,7 @@ use am_theming::ThemeManager;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use discord_rpc::DiscordRpc;
-use history::PlayHistoryDb;
+use history::{PlayHistoryDb,BrowserListening};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -45,6 +45,7 @@ struct BrowserSelection {
     generation: u64,
     // Opaque incarnation, not a credential; guards UI commands across daemon restarts.
     selection_id: Option<String>,
+    listening:BrowserListening,
     player: Option<Arc<dyn BrowserControl>>,
     selecting: bool,
     // Each generation has its own RAII I/O permit. A superseded read
@@ -53,13 +54,14 @@ struct BrowserSelection {
 }
 impl Default for BrowserSelection {
     fn default() -> Self {
-        Self { generation: 0, selection_id: None, player: None, selecting: false, io: Arc::new(Semaphore::new(1)) }
+        Self { generation: 0, selection_id: None, listening:BrowserListening::default(), player: None, selecting: false, io: Arc::new(Semaphore::new(1)) }
     }
 }
 impl BrowserSelection {
     fn next_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.selection_id = new_selection_id();
+        self.listening.reset();
         self.io = Arc::new(Semaphore::new(1));
     }
 }
@@ -88,7 +90,8 @@ struct DaemonState {
     fft_events: watch::Sender<Option<String>>,
     dbus_conn: Mutex<Option<zbus::Connection>>,
     discord: Mutex<DiscordRpc>,
-    history: Mutex<Option<PlayHistoryDb>>,
+    history: Arc<Mutex<Option<PlayHistoryDb>>>,
+    history_writes: Arc<Semaphore>,
     last_recorded_track: RwLock<String>,
 }
 
@@ -122,7 +125,8 @@ impl DaemonState {
             fft_events: watch::channel(None).0,
             dbus_conn: Mutex::new(None),
             discord: Mutex::new(DiscordRpc::new()),
-            history: Mutex::new(history_db),
+            history: Arc::new(Mutex::new(history_db)),
+            history_writes:Arc::new(Semaphore::new(1)),
             last_recorded_track: RwLock::new(String::new()),
         })
     }
@@ -208,8 +212,23 @@ impl DaemonState {
         match result {
             Ok(Ok(mut snapshot)) => {
                 match Self::verified_browser_track(&snapshot) {
-                    Ok(track) => self.publish_browser_track(track),
+                    Ok(track) => {
+                        let confirmed=snapshot.get("source_confirmed").and_then(Value::as_bool)==Some(true);
+                        if let Some(seconds)=browser.listening.observe(&track,std::time::Instant::now(),confirmed){
+                            // Do not wait on disk while holding media selection. At most one
+                            // local receipt can be in flight; skip rather than stall playback.
+                            if let Ok(permit)=self.history_writes.clone().try_acquire_owned(){
+                                let history=self.history.clone();let receipt=track.clone();
+                                tokio::task::spawn_blocking(move||{
+                                    let _permit=permit;
+                                    if let Some(db)=history.blocking_lock().as_ref(){let _=db.record_browser_observation(&receipt,seconds);}
+                                });
+                            }
+                        }
+                        self.publish_browser_track(track);
+                    }
                     Err(e) => {
+                        browser.listening.reset();
                         let reason=e.to_string();
                         if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason.clone());}
                         self.reset_browser_track();
@@ -225,6 +244,7 @@ impl DaemonState {
                 snapshot
             }
             result => {
+                browser.listening.reset();
                 let owner_lost=matches!(&result,Ok(Err(e)) if e.is::<BrowserOwnerLost>());
                 let reason=match result { Ok(Err(e))=>e.to_string(), _=>"Browser status timed out".into() };
                 if owner_lost {
@@ -1272,6 +1292,14 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
                     None => RpcResponse::err(id, -32000, "Failed to update DSP config"),
                 }
             }
+            "lumen.history" if state.mode==BackendMode::Browser=>{
+                let limit=req.params.get("limit").and_then(Value::as_u64).unwrap_or(10).min(100)as usize;
+                let history=state.history.clone();
+                let result=tokio::task::spawn_blocking(move||{
+                    let guard=history.blocking_lock();guard.as_ref().ok_or_else(||anyhow!("Local SQLite history unavailable"))?.browser_recent(limit)
+                }).await;
+                match result{Ok(Ok(v))=>RpcResponse::ok(id,v),Ok(Err(e))=>RpcResponse::err(id,-32000,e.to_string()),Err(_)=>RpcResponse::err(id,-32000,"Local history read failed")}
+            }
             "history.recent" => {
                 let limit = req
                     .params
@@ -2087,6 +2115,23 @@ mod stream_tests {
         assert_eq!(*replacement.actions.lock().unwrap(),vec!["playback.toggle"]);
         client.send(json!({"jsonrpc":"2.0","id":8,"method":"lumen.clear","params":{"selection_id":new}})).await;
         assert_eq!(client.response(8).await["result"]["selected"],Value::Null);
+        drop(client);tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lumen_history_rpc_reads_only_local_observation_rows(){
+        let db=PlayHistoryDb::from_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let actual=LiveTrackState{id:"/fixture/history".into(),title:"Observed fixture".into(),artist:"Synthetic artist".into(),..Default::default()};
+        db.record_browser_observation(&actual,30.0).unwrap();
+        let legacy=LiveTrackState{id:"legacy".into(),title:"Legacy fixture".into(),..Default::default()};
+        db.record_play(&legacy).unwrap();
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),Some(db),BackendMode::Browser);
+        let (d,c)=UnixStream::pair().unwrap();let handler=tokio::spawn(handle_client_stream(d,state));
+        let mut client=Peer::new(c);
+        client.send(json!({"jsonrpc":"2.0","id":1,"method":"lumen.history","params":{"limit":1000000}})).await;
+        let reply=client.response(1).await;
+        let rows=reply["result"]["observations"].as_array().unwrap();
+        assert_eq!(rows.len(),1);assert_eq!(rows[0]["title"],"Observed fixture");assert_eq!(rows[0]["observed_secs"],30.0);
         drop(client);tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
     }
 
