@@ -145,16 +145,26 @@ impl BrowserPlayer {
             .path(PATH)?.build().await?.get_all(InterfaceName::try_from(PLAYER)?).await?;
         let text = |key: &str| props.get(key).and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string();
         let flag = |key: &str| props.get(key).and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
-        let metadata: HashMap<String, OwnedValue> = props.get("Metadata").cloned()
-            .and_then(|v| HashMap::try_from(v).ok()).unwrap_or_default();
+        let metadata: HashMap<String, OwnedValue> = match props.get("Metadata").cloned() {
+            Some(v) => HashMap::try_from(v).map_err(|_| anyhow!("Invalid browser media metadata"))?,
+            None => HashMap::new(),
+        };
         let field = |key: &str| metadata.get(key).and_then(|v| <&str>::try_from(v).ok())
             .unwrap_or("").chars().take(4096).collect::<String>();
-        let id = metadata.get("mpris:trackid").cloned().and_then(|v| OwnedObjectPath::try_from(v).ok());
+        let id = metadata.get("mpris:trackid").cloned().and_then(|v| OwnedObjectPath::try_from(v).ok())
+            .filter(|v| v.as_str() != "/org/mpris/MediaPlayer2/TrackList/NoTrack");
         let length = metadata.get("mpris:length").and_then(|v| i64::try_from(v).ok()).unwrap_or(0).max(0) as f64 / 1_000_000.0;
         let position = props.get("Position").and_then(|v| i64::try_from(v).ok()).unwrap_or(0).max(0) as f64 / 1_000_000.0;
         let volume = props.get("Volume").and_then(|v| f64::try_from(v).ok()).filter(|v| v.is_finite()).unwrap_or(1.0);
         let artists = metadata.get("xesam:artist").cloned().and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default();
-        let evidence = source_evidence(&field("xesam:url"));
+        let evidence = match metadata.get("xesam:url") {
+            Some(value) => source_evidence(<&str>::try_from(value).map_err(|_| anyhow!("Invalid browser media URL"))?),
+            None => SourceEvidence::BrowserSelectionOnly,
+        };
+        let playback_status = text("PlaybackStatus");
+        if !matches!(playback_status.as_str(), "Playing"|"Paused"|"Stopped") {
+            bail!("Invalid or missing browser playback status");
+        }
         let track = LiveTrackState {
             id: id.as_ref().map(|v| v.to_string()).unwrap_or_default(),
             title: field("xesam:title"),
@@ -163,16 +173,14 @@ impl BrowserPlayer {
             artwork_url: String::new(), // no artwork fetch or private browser storage
             duration_secs: length,
             position_secs: position,
-            status: match text("PlaybackStatus").as_str() {
-                "Playing" => "Playing", "Paused" => "Paused", _ => "Stopped"
-            }.into(),
+            status: playback_status,
             volume, shuffle: flag("Shuffle"), repeat: match text("LoopStatus").as_str() {
                 "Track" => "one", "Playlist" => "all", _ => "none"
             }.into(), bitrate: 0,
         };
         let flags = ControlCapabilities {
             control: flag("CanControl"), play: flag("CanPlay"), pause: flag("CanPause"),
-            next: flag("CanGoNext"), previous: flag("CanGoPrevious"), seek: flag("CanSeek")
+            next: flag("CanGoNext"), previous: flag("CanGoPrevious"), seek: flag("CanSeek") && id.is_some() && length > 0.0
         };
         Ok((track, flags, id, length, evidence))
     }
@@ -186,7 +194,11 @@ impl BrowserPlayer {
             "source_confirmed":evidence==SourceEvidence::ApplePage,
             "source_other":evidence==SourceEvidence::OtherPage,
             "can_control":flags.control && evidence!=SourceEvidence::OtherPage,
-            "capabilities":{"play":flags.play,"pause":flags.pause,"next":flags.next,"previous":flags.previous,"seek":flags.seek},
+            "capabilities":{"play":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.play,
+                "pause":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.pause,
+                "next":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.next,
+                "previous":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.previous,
+                "seek":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.seek},
             "track":track,"authorization":"browser_managed"}))
     }
 

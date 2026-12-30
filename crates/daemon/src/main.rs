@@ -38,9 +38,15 @@ impl BackendMode {
     }
 }
 
+#[derive(Default)]
+struct BrowserSelection {
+    generation: u64,
+    player: Option<Arc<dyn BrowserControl>>,
+}
+
 struct DaemonState {
     mode: BackendMode,
-    browser: Mutex<Option<Arc<dyn BrowserControl>>>,
+    browser: Mutex<BrowserSelection>,
     track: RwLock<LiveTrackState>,
     authorized: RwLock<bool>,
     storefront: RwLock<String>,
@@ -74,7 +80,7 @@ impl DaemonState {
         let (events_tx, _) = broadcast::channel(128);
         Arc::new(Self {
             mode,
-            browser: Mutex::new(None),
+            browser: Mutex::new(BrowserSelection::default()),
             track: RwLock::new(LiveTrackState::default()),
             authorized: RwLock::new(false),
             storefront: RwLock::new(String::new()),
@@ -103,7 +109,7 @@ impl DaemonState {
                 return Err(anyhow!("This feature requires an authorized MusicKit developer integration. Use the official web player for login, catalog and library."));
             }
             let browser = self.browser.lock().await;
-            let selected = browser.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
+            let selected = browser.player.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
             return tokio::time::timeout(std::time::Duration::from_secs(4),
                 selected.command(method, params)).await.map_err(|_| anyhow!("Browser media control timed out"))?;
         }
@@ -122,14 +128,20 @@ impl DaemonState {
 
     async fn browser_status(&self) -> Value {
         let browser = self.browser.lock().await;
-        let Some(player) = browser.as_ref() else {
+        self.browser_status_locked(&browser).await
+    }
+
+    async fn browser_status_locked(&self, browser: &BrowserSelection) -> Value {
+        let Some(player) = browser.player.as_ref() else {
             return json!({"selected":null,"backend":"official_browser","authorization":"browser_managed"});
         };
         match tokio::time::timeout(std::time::Duration::from_secs(4), player.status()).await {
             Ok(Ok(snapshot)) => {
                 let other = snapshot.get("source_other").and_then(Value::as_bool).unwrap_or(false);
+                let controllable = snapshot.get("can_control").and_then(Value::as_bool).unwrap_or(false);
                 if let Ok(mut backend) = self.backend.write() {
                     *backend = if other { BackendStatus::Failed("Selected browser reports a different media page".into()) }
+                        else if !controllable { BackendStatus::Failed("Selected browser does not allow media control".into()) }
                         else { BackendStatus::Ready };
                 }
                 if !other {
@@ -158,9 +170,27 @@ impl DaemonState {
         self.clear_live_snapshots();
     }
 
+    async fn select_browser_with<F>(&self, future: F) -> Result<Value>
+    where F: std::future::Future<Output=Result<Arc<dyn BrowserControl>>> {
+        let generation = {
+            let mut browser = self.browser.lock().await;
+            browser.generation = browser.generation.wrapping_add(1);
+            browser.generation
+        };
+        let player = tokio::time::timeout(std::time::Duration::from_secs(4), future)
+            .await.map_err(|_| anyhow!("Browser selection timed out"))??;
+        let mut browser = self.browser.lock().await;
+        if browser.generation != generation {
+            return Err(anyhow!("Browser selection superseded by a newer request"));
+        }
+        browser.player = Some(player);
+        Ok(self.browser_status_locked(&browser).await)
+    }
+
     async fn clear_browser(&self) {
         let mut browser = self.browser.lock().await;
-        *browser = None;
+        browser.generation = browser.generation.wrapping_add(1);
+        browser.player = None;
         if let Ok(mut backend) = self.backend.write() { *backend = BackendStatus::Disconnected; }
         self.reset_browser_track();
     }
@@ -786,13 +816,12 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
             "browser.select" if state.mode == BackendMode::Browser => {
                 let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
                 let confirmed = req.params.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
-                match tokio::time::timeout(std::time::Duration::from_secs(4), BrowserPlayer::select(name, confirmed)).await {
-                    Ok(Ok(player)) => {
-                        *state.browser.lock().await = Some(Arc::new(player));
-                        RpcResponse::ok(id,state.browser_status().await)
-                    }
-                    Ok(Err(e)) => RpcResponse::err(id,-32000,e.to_string()),
-                    Err(_) => RpcResponse::err(id,-32000,"Browser selection timed out"),
+                match state.select_browser_with(async {
+                    let player = BrowserPlayer::select(name, confirmed).await?;
+                    Ok(Arc::new(player) as Arc<dyn BrowserControl>)
+                }).await {
+                    Ok(snapshot) => RpcResponse::ok(id,snapshot),
+                    Err(e) => RpcResponse::err(id,-32000,e.to_string()),
                 }
             }
             "browser.status" if state.mode == BackendMode::Browser => {
@@ -1446,7 +1475,7 @@ mod stream_tests {
         fn status(&self) -> browser_backend::BrowserFuture<'_> {
             Box::pin(async {
                 Ok(json!({"backend":"official_browser","selected":"org.mpris.MediaPlayer2.firefox.test",
-                    "source_confirmed":true,"source_other":false,"authorization":"browser_managed",
+                    "source_confirmed":true,"source_other":false,"can_control":true,"authorization":"browser_managed",
                     "track":LiveTrackState { title:"Synthetic fixture".into(),status:"Paused".into(),..Default::default() }}))
             })
         }
@@ -1471,7 +1500,7 @@ mod stream_tests {
         client.send(json!({"jsonrpc":"2.0","id":2,"method":"playback.play"})).await;
         assert!(client.response(2).await.get("error").is_some());
         let mock=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
-        *state.browser.lock().await = Some(mock.clone());
+        state.browser.lock().await.player = Some(mock.clone());
         client.send(json!({"jsonrpc":"2.0","id":3,"method":"daemon.status"})).await;
         let status=client.response(3).await;
         assert_eq!(status["result"]["backend_status"],"ready");
@@ -1492,6 +1521,38 @@ mod stream_tests {
         assert_eq!(*mock.actions.lock().unwrap(),vec!["playback.toggle"]);
         drop(client);
         tokio::time::timeout(Duration::from_secs(2),client_handler).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_selection_never_overwrites_clear_or_new_selection() {
+        for replace in [false, true] {
+            let state = DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+            let (begun, started) = tokio::sync::oneshot::channel::<()>();
+            let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+            let slow = state.clone();
+            let slow_player = Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+            let old = slow_player.clone();
+            let task = tokio::spawn(async move {
+                slow.select_browser_with(async {
+                    begun.send(()).unwrap();
+                    wait.await.unwrap();
+                    Ok(old as Arc<dyn BrowserControl>)
+                }).await
+            });
+            started.await.unwrap();
+            state.clear_browser().await;
+            let fresh = Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+            if replace {
+                let new = fresh.clone();
+                state.select_browser_with(async { Ok(new as Arc<dyn BrowserControl>) }).await.unwrap();
+            }
+            resume.send(()).unwrap();
+            assert!(task.await.unwrap().unwrap_err().to_string().contains("superseded"));
+            let result = state.call_worker("playback.toggle",json!({})).await;
+            assert_eq!(result.is_ok(),replace);
+            assert!(slow_player.actions.lock().unwrap().is_empty());
+            assert_eq!(fresh.actions.lock().unwrap().len(),usize::from(replace));
+        }
     }
 
 }
