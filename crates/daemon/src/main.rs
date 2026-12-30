@@ -37,6 +37,8 @@ struct DaemonState {
     backend: RwLock<BackendStatus>,
     shutdown: watch::Sender<bool>,
     events_tx: broadcast::Sender<String>,
+    track_events: watch::Sender<Option<String>>,
+    fft_events: watch::Sender<Option<String>>,
     dbus_conn: Mutex<Option<zbus::Connection>>,
     discord: Mutex<DiscordRpc>,
     history: Mutex<Option<PlayHistoryDb>>,
@@ -67,6 +69,8 @@ impl DaemonState {
             backend: RwLock::new(BackendStatus::Disconnected),
             shutdown: watch::channel(false).0,
             events_tx,
+            track_events: watch::channel(None).0,
+            fft_events: watch::channel(None).0,
             dbus_conn: Mutex::new(None),
             discord: Mutex::new(DiscordRpc::new()),
             history: Mutex::new(history_db),
@@ -101,8 +105,19 @@ impl DaemonState {
     fn broadcast_event(&self, method: &str, params: Value) {
         let msg = RpcRequest::notification(method, params);
         if let Ok(line) = serde_json::to_string(&msg) {
-            let _ = self.events_tx.send(line);
+            match method {
+                "event.track_state" => { self.track_events.send_replace(Some(line)); }
+                "event.fft" => { self.fft_events.send_replace(Some(line)); }
+                _ => { let _ = self.events_tx.send(line); }
+            }
         }
+    }
+
+    fn clear_live_snapshots(&self) {
+        self.fft_events.send_replace(None);
+        self.broadcast_event("event.track_state", json!(LiveTrackState {
+            status: "Stopped".into(), ..Default::default()
+        }));
     }
 }
 
@@ -500,6 +515,7 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
                         if let Ok(mut track) = state.track.write() {
                             *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
                         }
+                        state.clear_live_snapshots();
                         emit_mpris_changes(&state).await;
                         state.broadcast_event("event.backend_state", params);
                     }
@@ -609,6 +625,7 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
             if let Ok(mut track) = state.track.write() {
                 *track = LiveTrackState { status: "Stopped".into(), ..Default::default() };
             }
+            state.clear_live_snapshots();
             // Publish under the same slot lock so a newer connection's
             // "connected" signal cannot be preceded by a stale disconnect.
             state.broadcast_event("event.worker_status", json!({ "connected": false }));
@@ -618,22 +635,51 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
 
 async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
     let (read_half, mut write_half) = stream.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    const CLIENT_QUEUE: usize = 32;
+    const WRITE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    let (tx, mut rx) = mpsc::channel::<String>(CLIENT_QUEUE);
+    let (track_tx, mut track_rx) = watch::channel::<Option<String>>(None);
+    let (fft_tx, mut fft_rx) = watch::channel::<Option<String>>(None);
+    let (client_closed, mut closed_rx) = watch::channel(false);
+    let writer_closed = client_closed.clone();
 
     let writer = tokio::spawn(async move {
-        while let Some(mut line) = rx.recv().await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                control = rx.recv() => match control { Some(line) => Some(line), None => break },
+                changed = track_rx.changed() => {
+                    if changed.is_err() { break }
+                    track_rx.borrow_and_update().clone()
+                }
+                changed = fft_rx.changed() => {
+                    if changed.is_err() { break }
+                    fft_rx.borrow_and_update().clone()
+                }
+            };
+            let Some(mut line) = item else { continue };
             line.push('\n');
-            if write_half.write_all(line.as_bytes()).await.is_err() {
+            let write = async {
+                write_half.write_all(line.as_bytes()).await?;
+                write_half.flush().await
+            };
+            if !matches!(tokio::time::timeout(WRITE_GRACE, write).await, Ok(Ok(()))) {
                 break;
             }
-            let _ = write_half.flush().await;
         }
+        writer_closed.send_replace(true);
     });
 
     let mut sub_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lines = BufReader::new(read_half).lines();
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        if *closed_rx.borrow() { break; }
+        let line = tokio::select! {
+            biased;
+            _ = closed_rx.changed() => break,
+            value = lines.next_line() => match value { Ok(Some(line)) => line, _ => break }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -644,7 +690,7 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
             Err(e) => {
                 let err = RpcResponse::err(Value::Null, -32700, format!("Parse error: {e}"));
                 if let Ok(s) = serde_json::to_string(&err) {
-                    let _ = tx.send(s);
+                    if tx.send_timeout(s, WRITE_GRACE).await.is_err() { break; }
                 }
                 continue;
             }
@@ -687,13 +733,39 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
             "events.subscribe" => {
                 if sub_task.is_none() {
                     let mut b_rx = state.events_tx.subscribe();
+                    let mut live_track = state.track_events.subscribe();
+                    let mut live_fft = state.fft_events.subscribe();
                     let out_tx = tx.clone();
+                    let out_track = track_tx.clone();
+                    let out_fft = fft_tx.clone();
+                    let sub_closed = client_closed.clone();
                     sub_task = Some(tokio::spawn(async move {
-                        while let Ok(ev_line) = b_rx.recv().await {
-                            if out_tx.send(ev_line).is_err() {
-                                break;
+                        out_track.send_replace(live_track.borrow_and_update().clone());
+                        out_fft.send_replace(live_fft.borrow_and_update().clone());
+                        loop {
+                            tokio::select! {
+                                biased;
+                                event = b_rx.recv() => {
+                                    match event {
+                                        Ok(line) => {
+                                            if out_tx.send_timeout(line, WRITE_GRACE).await.is_err() { break; }
+                                        }
+                                        // Controls must never disappear silently. Close
+                                        // the lagged stream so the client resubscribes.
+                                        Err(_) => break,
+                                    }
+                                },
+                                changed = live_track.changed() => {
+                                    if changed.is_err() { break; }
+                                    out_track.send_replace(live_track.borrow_and_update().clone());
+                                },
+                                changed = live_fft.changed() => {
+                                    if changed.is_err() { break; }
+                                    out_fft.send_replace(live_fft.borrow_and_update().clone());
+                                },
                             }
                         }
+                        sub_closed.send_replace(true);
                     }));
                 }
                 RpcResponse::ok(id, json!({ "subscribed": true }))
@@ -924,7 +996,7 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
 
         if req.id.is_some() {
             if let Ok(s) = serde_json::to_string(&response) {
-                let _ = tx.send(s);
+                if tx.send_timeout(s, WRITE_GRACE).await.is_err() { break; }
             }
         }
     }
@@ -1201,4 +1273,40 @@ mod stream_tests {
         tokio::time::timeout(Duration::from_secs(2), first).await.unwrap().unwrap();
         assert!(!state.is_worker_connected().await);
     }
+    #[tokio::test]
+    async fn subscriber_receives_latest_snapshots_after_large_flood_and_controls() {
+        let state = state();
+        // The latest snapshots occupy two slots, not 20,000 FIFO events.
+        for i in 0..10000 {
+            state.broadcast_event("event.track_state", json!({"position_secs":i}));
+            state.broadcast_event("event.fft", json!({"bars":[i]}));
+        }
+        let (daemon, client) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn(handle_client_stream(daemon, state.clone()));
+        let mut peer = Peer::new(client);
+        peer.send(json!({"jsonrpc":"2.0","id":1,"method":"events.subscribe"})).await;
+        let mut got_ack = false;
+        let mut got_track = false;
+        let mut got_fft = false;
+        for _ in 0..3 {
+            let msg = peer.next().await;
+            match msg.get("method").and_then(Value::as_str) {
+                Some("event.track_state") => {
+                    assert_eq!(msg["params"]["position_secs"], 9999);
+                    got_track = true;
+                }
+                Some("event.fft") => {
+                    assert_eq!(msg["params"]["bars"][0], 9999);
+                    got_fft = true;
+                }
+                _ => { assert_eq!(msg["result"]["subscribed"], true); got_ack = true; }
+            }
+        }
+        assert!(got_ack && got_track && got_fft);
+        state.broadcast_event("event.raise_ui", json!({}));
+        assert_eq!(peer.method("event.raise_ui").await["method"], "event.raise_ui");
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), handler).await.unwrap().unwrap();
+    }
+
 }
