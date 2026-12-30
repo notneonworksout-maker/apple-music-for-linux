@@ -4,7 +4,7 @@ A native **Rust + GTK4 / libadwaita** Apple Music desktop client and terminal su
 
 **Current goal:** reliable legitimate provider-managed playback and controls first; 120–200 MB total steady-state PSS (daemon, GTK, playback engine and children), with a 200 MB budget, then UI polish. Not a verified release or measured memory claim. We are evaluating WebKitGTK as an Electron alternative; official service/decoder compatibility and actual total PSS must pass before selection.
 
-The experimental existing worker requires a developer token provisioned by the app owner through [Apple MusicKit](https://developer.apple.com/musickit/), stored locally in config.toml, and normal user authorization. Do not put tokens or private keys into this repository. There is no token scraping, cookie extraction, origin rewriting or CDM verification bypass in the recovery worker; provider-managed audio is not intercepted for DSP. **Actual Apple Music playback remains unqualified.** See [recovery evidence](docs/RECOVERY-BASELINE.md) and [backend rework](docs/PLAYBACK-BACKEND-REWORK.md).
+The default no-developer-account backend controls the official Apple Music web player using standard MPRIS and never starts Electron. See [browser mode and limitations](docs/BROWSER-MODE.md). The optional experimental MusicKit worker requires a developer token provisioned by the app owner through [Apple MusicKit](https://developer.apple.com/musickit/), stored locally in config.toml, and normal user authorization. Do not put tokens or private keys into this repository. There is no token scraping, cookie extraction, origin rewriting or CDM verification bypass in the recovery worker; provider-managed audio is not intercepted for DSP. **Actual Apple Music playback remains unqualified.** See [recovery evidence](docs/RECOVERY-BASELINE.md) and [backend rework](docs/PLAYBACK-BACKEND-REWORK.md).
 
 ## Existing architecture (features under qualification)
 - **`crates/core` (`am-core`):** Shared Unix socket JSON-RPC 2.0 protocol (`worker.sock`, `daemon.sock`), persistent TOML config, 10-band EQ + AutoEQ profiles, `layout.toml` engine, keybind & scrobbler configs.
@@ -31,7 +31,10 @@ cd shell && npm install && cd ..
 
 ### 3. Usage
 ```bash
-apple-music-linux                         # Launch daemon + native GTK4 UI
+apple-music-daemon --backend=browser      # Recovery backend, no Electron
+amctl browser open                       # Open Apple's official web player
+amctl browser list                       # List exact browser media sessions
+# Explicitly select a listed browser with amctl browser select NAME --confirm
 apple-music-ui --mode=island --edge=top   # Hyprland Dynamic Island pill
 am-tui                                    # Vim-keybound terminal client
 amctl status --json                       # Scriptable CLI / Waybar JSON (`amctl waybar`)
