@@ -179,7 +179,8 @@ pub(crate) fn build(app:&adw::Application){
     let running=Rc::new(Cell::new(false));
     {
         let model=model.clone();let hits=hits.clone();
-        area.set_draw_func(move|_,cr,w,h|{*hits.borrow_mut()=lumen_visual::render(cr,&assets,&model.borrow(),w as f64,h as f64);});
+        let cache=RefCell::new(lumen_visual::SceneCache::default());
+        area.set_draw_func(move|_,cr,w,h|{*hits.borrow_mut()=lumen_visual::render_cached(&mut cache.borrow_mut(),cr,&assets,&model.borrow(),w as f64,h as f64);});
     }
     let (tx,rx)=mpsc::sync_channel(8);let (updates,out)=mpsc::sync_channel(8);
     std::thread::spawn(move||worker(rx,updates));

@@ -30,6 +30,7 @@ impl Rect{
     pub fn new(x:f64,y:f64,w:f64,h:f64)->Self{Self{x,y,w,h}}
     pub fn contains(&self,x:f64,y:f64)->bool{x>=self.x&&x<=self.x+self.w&&y>=self.y&&y<=self.y+self.h}
 }
+#[derive(Clone)]
 pub struct Hit{pub rect:Rect,pub action:Action,pub enabled:bool}
 
 pub struct Album {pub title:&'static str,pub artist:&'static str,pub kind:&'static str,pub tracks:&'static[(&'static str,u32)]}
@@ -45,7 +46,7 @@ pub const ALBUMS:[Album;9]=[
     Album{title:"Terminal Green",artist:"Circuit Youth",kind:"Single",tracks:&[("Terminal Green",240),("Frequency Shift",248)]},
 ];
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq)]
 pub struct Model {
     pub mode:Mode,pub motion:Motion,pub selected:usize,pub open:f64,pub target_open:bool,pending_album:Option<usize>,
     pub rotation:f64,pub tilt:f64,pub tilt_target:f64,pub status:FrontendSnapshot,pub fixture:bool,
@@ -250,7 +251,7 @@ fn draw_case(c:&Context,a:&Assets,m:&Model,region:Rect){
     let _=c.restore();let _=c.restore();
 }
 
-pub fn render(c:&Context,a:&Assets,m:&Model,width:f64,height:f64)->Vec<Hit>{
+fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:bool)->Vec<Hit>{
     let mut hits=Vec::new();color(c,0x13272B);let _=c.paint();
     let scale=(width/W).min(height/H);let _=c.save();
     c.translate((width-W*scale)/2.0,(height-H*scale)/2.0);c.scale(scale,scale);
@@ -283,9 +284,7 @@ pub fn render(c:&Context,a:&Assets,m:&Model,width:f64,height:f64)->Vec<Hit>{
         stroke(c,well,PETROL,7.0,2.0);text(c,55.0,226.0,"OPTICAL TRANSPORT",12.0,0xA5C9BB,true,true);
         c.arc(768.0,222.0,5.0,0.0,2.0*PI);color(c,if m.playing(){PHOSPHOR}else{ORANGE});let _=c.fill();
         text(c,781.0,225.0,if m.playing(){"ACTIVE"}else{"READY"},10.0,PHOSPHOR,true,true);
-        draw_case(c,a,m,Rect::new(55.0,232.0,775.0,290.0));
-        text(c,53.0,536.0,"● COMPACT DISC  /  DIGITAL STEREO",11.0,0xB2CEC1,true,true);
-        text(c,719.0,536.0,"CLICK / TILT",10.0,0xADC6B6,false,true);
+        if draw_dynamic{draw_deck_overlay(c,a,m);}
         hits.push(Hit{rect:Rect::new(260.0,236.0,390.0,282.0),action:Action::OpenCase,enabled:true});
         let panel=Rect::new(869.0,198.0,541.0,354.0);gradfill(c,panel,0xAABCB0,0xCED9CD,6.0);stroke(c,panel,0x68887C,6.0,2.0);
         lcd(c,Rect::new(882.0,211.0,515.0,73.0));
@@ -361,6 +360,45 @@ pub fn render(c:&Context,a:&Assets,m:&Model,width:f64,height:f64)->Vec<Hit>{
     fit(c,900.0,885.0,&m.feedback,9.0,INK,false,500.0);
     let _=c.restore();let _=status_color;hits
 }
+fn draw_deck_overlay(c:&Context,a:&Assets,m:&Model){
+    draw_case(c,a,m,Rect::new(55.0,232.0,775.0,290.0));
+    text(c,53.0,536.0,"● COMPACT DISC  /  DIGITAL STEREO",11.0,0xB2CEC1,true,true);
+    text(c,719.0,536.0,"CLICK / TILT",10.0,0xADC6B6,false,true);
+}
+pub fn render(c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
+    render_base(c,a,m,w,h,true)
+}
+/// Keep at most one static native-size surface. The moving jewel case is the
+/// only overlay re-rendered at animation cadence; backend/state updates
+/// invalidate the base. A failed allocation uses the ordinary renderer.
+#[derive(Default)]
+pub struct SceneCache{entry:Option<(Model,ImageSurface,Vec<Hit>)>,pub rebuilds:u64}
+impl SceneCache{
+    fn render(&mut self,c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
+        if m.mode!=Mode::Deck{
+            self.entry=None;return render(c,a,m,w,h)
+        }
+        let mut key=m.clone();key.open=0.0;key.rotation=0.0;key.tilt=0.0;key.tilt_target=0.0;key.pending_album=None;
+        if self.entry.as_ref().map(|(old,_,_)|old!=&key).unwrap_or(true){
+            self.entry=None;
+            if let Ok(surface)=ImageSurface::create(Format::ARgb32,W as i32,H as i32){
+                if let Ok(context)=Context::new(&surface){
+                    let hits=render_base(&context,a,m,W,H,false);
+                    if context.status().is_ok(){self.rebuilds+=1;self.entry=Some((key,surface,hits));}
+                }
+            }
+        }
+        let Some((_,base,hits))=&self.entry else{return render(c,a,m,w,h)};
+        color(c,0x13272B);let _=c.paint();let _=c.save();
+        let scale=(w/W).min(h/H);c.translate((w-W*scale)/2.0,(h-H*scale)/2.0);c.scale(scale,scale);
+        c.rectangle(0.0,0.0,W,H);c.clip();let _=c.set_source_surface(base,0.0,0.0);let _=c.paint();
+        draw_deck_overlay(c,a,m);let _=c.restore();
+        hits.clone()
+    }
+}
+pub fn render_cached(cache:&mut SceneCache,c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
+    cache.render(c,a,m,w,h)
+}
 fn shelf(c:&Context,a:&Assets,m:&Model,hits:&mut Vec<Hit>,r:Rect,large:bool){
     lcd(c,r);text(c,r.x+18.0,r.y+28.0,"YOUR RECORDS / FICTIONAL REFERENCE",11.0,ORANGE,true,true);
     text(c,r.x+18.0,r.y+52.0,if m.mode==Mode::Tapes{"Mixtapes"}else{"The collection"},20.0,PHOSPHOR,true,false);
@@ -428,6 +466,30 @@ pub fn snapshot(path:&str,profile:bool,fixture:bool)->anyhow::Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn deck_cache_reuses_static_base_and_matches_direct_render(){
+        let a=Assets::load().unwrap();let mut m=Model::preview(false);
+        let mut cache=SceneCache::default();
+        let mut direct=ImageSurface::create(Format::ARgb32,W as i32,H as i32).unwrap();
+        let mut cached=ImageSurface::create(Format::ARgb32,W as i32,H as i32).unwrap();
+        {
+            let c=Context::new(&cached).unwrap();
+            render_cached(&mut cache,&c,&a,&m,W,H);assert_eq!(cache.rebuilds,1);
+            m.advance(0.1);render_cached(&mut cache,&c,&a,&m,W,H);assert_eq!(cache.rebuilds,1);
+            let d=Context::new(&direct).unwrap();render(&d,&a,&m,W,H);
+        }
+        direct.flush();cached.flush();
+        let d=direct.data().unwrap();let p=cached.data().unwrap();
+        let mut nonmatching=0usize;
+        for (a,b) in d.chunks_exact(4).zip(p.chunks_exact(4)){
+            if a.iter().zip(b).any(|(a,b)|a.abs_diff(*b)>2){nonmatching+=1;}
+        }
+        assert!(nonmatching<5,"{nonmatching} mismatched pixels");
+        drop(d);drop(p);
+        m.feedback="changed".into();
+        let c=Context::new(&cached).unwrap();render_cached(&mut cache,&c,&a,&m,W,H);
+        assert_eq!(cache.rebuilds,2);
+        m.mode=Mode::Profile;render_cached(&mut cache,&c,&a,&m,W,H);assert!(cache.entry.is_none());
+    }
     #[test]fn album_switch_closes_before_swapping_and_reopens(){
         let mut m=Model::default();m.select_album(1);
         assert_eq!(m.selected,0);m.advance(0.1);assert_eq!(m.selected,0);
