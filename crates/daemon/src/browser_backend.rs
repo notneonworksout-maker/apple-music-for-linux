@@ -43,11 +43,31 @@ enum SourceEvidence {
 fn source_evidence(url: &str) -> SourceEvidence {
     if url.is_empty() { return SourceEvidence::BrowserSelectionOnly; }
     match reqwest::Url::parse(url) {
-        Ok(parsed) if parsed.scheme() == "https" &&
+        Ok(parsed) if parsed.scheme() == "https" && parsed.username().is_empty() &&
+            parsed.password().is_none() && parsed.port().is_none() &&
             parsed.host_str().map(|h| h.eq_ignore_ascii_case("music.apple.com")).unwrap_or(false)
             => SourceEvidence::ApplePage,
         _ => SourceEvidence::OtherPage,
     }
+}
+
+/// Standard MPRIS-provided artwork, never browser cache reads or catalog calls.
+/// Apple documents resolved image/thumb URLs on its mzstatic delivery domain.
+/// Do not display a URL from an unverified media page or forward credentials,
+/// private signed query strings, file/data URIs, or non-image endpoints.
+fn allowed_artwork(url:&str,evidence:SourceEvidence)->String{
+    if evidence!=SourceEvidence::ApplePage || url.len()>2048{return String::new();}
+    let Ok(parsed)=reqwest::Url::parse(url) else{return String::new()};
+    let Some(host)=parsed.host_str() else{return String::new()};
+    let path=parsed.path().to_ascii_lowercase();
+    if parsed.scheme()!="https" || !parsed.username().is_empty() || parsed.password().is_some() ||
+        parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() ||
+        !(host=="mzstatic.com" || host.ends_with(".mzstatic.com")) ||
+        !path.starts_with("/image/thumb/") ||
+        ![".jpg",".jpeg",".png",".webp"].iter().any(|suffix|path.ends_with(suffix)){
+        return String::new();
+    }
+    parsed.to_string()
 }
 
 #[derive(Debug, Default)]
@@ -58,6 +78,7 @@ struct ControlCapabilities {
     next: bool,
     previous: bool,
     seek: bool,
+    volume: bool,
 }
 #[derive(Debug)]
 enum Action {
@@ -80,7 +101,7 @@ fn plan_action(method: &str, params: &Value, flags: &ControlCapabilities,
         "playback.stop" => Action::Method("Stop"),
         "playback.next" if flags.next => Action::Method("Next"),
         "playback.previous" if flags.previous => Action::Method("Previous"),
-        "playback.set_volume" => {
+        "playback.set_volume" if flags.volume => {
             let v = params.get("volume").and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 .ok_or_else(|| anyhow!("Volume must be between 0 and 1"))?;
@@ -182,7 +203,8 @@ impl BrowserPlayer {
             .filter(|v| v.as_str() != "/org/mpris/MediaPlayer2/TrackList/NoTrack");
         let length = metadata.get("mpris:length").and_then(|v| i64::try_from(v).ok()).unwrap_or(0).max(0) as f64 / 1_000_000.0;
         let position = props.get("Position").and_then(|v| i64::try_from(v).ok()).unwrap_or(0).max(0) as f64 / 1_000_000.0;
-        let volume = props.get("Volume").and_then(|v| f64::try_from(v).ok()).filter(|v| v.is_finite()).unwrap_or(1.0);
+        let reported_volume=props.get("Volume").and_then(|v|f64::try_from(v).ok()).filter(|v|v.is_finite()&&*v>=0.0);
+        let volume=reported_volume.unwrap_or(1.0);
         let artists = metadata.get("xesam:artist").cloned().and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default();
         let evidence = match metadata.get("xesam:url") {
             Some(value) => source_evidence(<&str>::try_from(value).map_err(|_| anyhow!("Invalid browser media URL"))?),
@@ -197,7 +219,7 @@ impl BrowserPlayer {
             title: field("xesam:title"),
             artist: artists.join(", ").chars().take(4096).collect(),
             album: field("xesam:album"),
-            artwork_url: String::new(), // no artwork fetch or private browser storage
+            artwork_url: allowed_artwork(&field("mpris:artUrl"),evidence), // reference only; no fetch
             duration_secs: length,
             position_secs: position,
             status: playback_status,
@@ -207,7 +229,8 @@ impl BrowserPlayer {
         };
         let flags = ControlCapabilities {
             control: flag("CanControl"), play: flag("CanPlay"), pause: flag("CanPause"),
-            next: flag("CanGoNext"), previous: flag("CanGoPrevious"), seek: flag("CanSeek") && id.is_some() && length > 0.0
+            next: flag("CanGoNext"), previous: flag("CanGoPrevious"), seek: flag("CanSeek") && id.is_some() && length > 0.0,
+            volume: reported_volume.is_some()
         };
         Ok((track, flags, id, length, evidence))
     }
@@ -226,7 +249,11 @@ impl BrowserPlayer {
                 "pause":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.pause,
                 "next":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.next,
                 "previous":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.previous,
-                "seek":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.seek},
+                "seek":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.seek,
+                "volume":flags.control && evidence!=SourceEvidence::OtherPage && flags.volume,
+                "stop":flags.control && evidence!=SourceEvidence::OtherPage,
+                "toggle":flags.control && evidence!=SourceEvidence::OtherPage &&
+                    if track.status=="Playing" {flags.pause}else{flags.play}},
             "track":if evidence==SourceEvidence::OtherPage { Value::Null } else { json!(track) },
             "authorization":"browser_managed"}))
     }
@@ -279,8 +306,23 @@ mod tests {
         assert_eq!(source_evidence("file:///tmp/a"), SourceEvidence::OtherPage);
     }
     #[test]
+    fn artwork_reference_uses_only_confirmed_apple_https_image_without_secrets() {
+        let safe="https://is1-ssl.mzstatic.com/image/thumb/fixture/400x400bb.jpg";
+        assert_eq!(allowed_artwork(safe,SourceEvidence::ApplePage),safe);
+        assert!(allowed_artwork(safe,SourceEvidence::BrowserSelectionOnly).is_empty());
+        for url in [
+            "file:///home/user/secret.jpg","data:image/jpeg;base64,abc",
+            "http://is1-ssl.mzstatic.com/image/thumb/fixture/cover.jpg",
+            "https://mzstatic.com.example.invalid/image/thumb/fixture/cover.jpg",
+            "https://is1-ssl.mzstatic.com/image/thumb/fixture/cover.jpg?private=abc",
+            "https://user:pass@is1-ssl.mzstatic.com/image/thumb/fixture/cover.jpg",
+            "https://is1-ssl.mzstatic.com:444/image/thumb/fixture/cover.jpg",
+            "https://is1-ssl.mzstatic.com/other/track.mp3",
+        ] {assert!(allowed_artwork(url,SourceEvidence::ApplePage).is_empty(),"{url}");}
+    }
+    #[test]
     fn capability_checked_actions_are_standard_mpris_only() {
-        let flags = ControlCapabilities { control:true, play:true, pause:true, next:true, previous:false, seek:true };
+        let flags = ControlCapabilities { control:true, play:true, pause:true, next:true, previous:false, seek:true, volume:true };
         assert!(matches!(plan_action("playback.play",&json!({}),&flags,None,60.0,false,SourceEvidence::ApplePage).unwrap(),Action::Method("Play")));
         assert!(plan_action("playback.previous",&json!({}),&flags,None,60.0,false,SourceEvidence::ApplePage).is_err());
         assert!(plan_action("api.library",&json!({}),&flags,None,60.0,false,SourceEvidence::ApplePage).is_err());
@@ -345,6 +387,7 @@ mod wire_tests {
                 ("xesam:title".into(), ZValue::from("Fixture Track")),
                 ("xesam:artist".into(), ZValue::from(vec!["Fixture Artist","Second Artist"])),
                 ("xesam:album".into(), ZValue::from("Fixture Album")),
+                ("mpris:artUrl".into(), ZValue::from("https://is1-ssl.mzstatic.com/image/thumb/fixture/400x400bb.jpg")),
                 ("xesam:url".into(), ZValue::from(self.source.lock().unwrap().clone())),
             ])
         }
@@ -387,6 +430,7 @@ mod wire_tests {
         assert_eq!(track.title,"Fixture Track");
         assert_eq!(track.artist,"Fixture Artist, Second Artist");
         assert_eq!(track.album,"Fixture Album");
+        assert_eq!(track.artwork_url,"https://is1-ssl.mzstatic.com/image/thumb/fixture/400x400bb.jpg");
         assert_eq!(track.position_secs,2.5);
         assert_eq!(len,60.0);
         assert_eq!(evidence,SourceEvidence::ApplePage);
