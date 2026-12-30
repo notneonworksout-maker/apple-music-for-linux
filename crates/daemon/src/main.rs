@@ -7,6 +7,7 @@ mod backend;
 mod shutdown;
 mod browser_backend;
 mod diagnostic;
+mod framing;
 
 use am_core::config::AppConfig;
 use am_core::dsp::{builtin_dsp_presets, DspConfig, EQ_FREQUENCIES};
@@ -21,7 +22,9 @@ use history::PlayHistoryDb;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
+#[cfg(test)]
+use tokio::io::AsyncBufReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use backend::BackendStatus;
@@ -570,7 +573,7 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         }
     });
 
-    let mut lines = BufReader::new(read_half).lines();
+    let mut lines = BufReader::new(read_half);
     loop {
         if *closed.borrow() {
             break;
@@ -578,7 +581,7 @@ async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
         let line = tokio::select! {
             biased;
             _ = closed.changed() => break,
-            line = lines.next_line() => match line {
+            line = framing::read_frame(&mut lines, framing::WORKER_FRAME_LIMIT) => match line {
                 Ok(Some(line)) => line,
                 _ => break,
             }
@@ -779,14 +782,14 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
     });
 
     let mut sub_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut lines = BufReader::new(read_half).lines();
+    let mut lines = BufReader::new(read_half);
 
     loop {
         if *closed_rx.borrow() { break; }
         let line = tokio::select! {
             biased;
             _ = closed_rx.changed() => break,
-            value = lines.next_line() => match value { Ok(Some(line)) => line, _ => break }
+            value = framing::read_frame(&mut lines, framing::CLIENT_FRAME_LIMIT) => match value { Ok(Some(line)) => line, _ => break }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1255,11 +1258,18 @@ async fn main() -> Result<()> {
 
     // Client socket accept loop
     let c_state = state.clone();
+    let client_slots = Arc::new(tokio::sync::Semaphore::new(16));
     let client_accept = tokio::spawn(async move {
         loop {
             match daemon_listener.accept().await {
                 Ok((stream, _)) => {
-                    tokio::spawn(handle_client_stream(stream, c_state.clone()));
+                    if let Ok(permit) = client_slots.clone().try_acquire_owned() {
+                        let state = c_state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_client_stream(stream,state).await;
+                        });
+                    }
                 }
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             }
@@ -1553,6 +1563,23 @@ mod stream_tests {
             assert!(slow_player.actions.lock().unwrap().is_empty());
             assert_eq!(fresh.actions.lock().unwrap().len(),usize::from(replace));
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_client_frame_closes_only_its_connection() {
+        let state = DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let (daemon, mut client) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn(handle_client_stream(daemon,state.clone()));
+        let payload = vec![b'x'; framing::CLIENT_FRAME_LIMIT+1];
+        let _ = client.write_all(&payload).await;
+        tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+        let (daemon, client) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn(handle_client_stream(daemon,state));
+        let mut fresh = Peer::new(client);
+        fresh.send(json!({"jsonrpc":"2.0","id":1,"method":"daemon.status"})).await;
+        assert_eq!(fresh.response(1).await["result"]["backend_mode"],"official_browser");
+        drop(fresh);
+        tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
     }
 
 }
