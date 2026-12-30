@@ -24,6 +24,11 @@ amctl browser select org.mpris.MediaPlayer2.firefox.instance123 --confirm
 amctl browser status
 amctl toggle
 ```
+A minimal stock GTK validation controller can also be launched with
+`apple-music-ui --mode=browser`. It provides the same explicit browser
+selection, media controls and status. It is not a visual redesign or a
+replacement native catalog. The original provider UI is retained separately.
+
 The name above is illustrative; use the exact observed service. It must be
 a supported browser MPRIS name. The selected well-known name is pinned to
 its exact current D-Bus owner. If it changes, reselect. If the reported
@@ -53,8 +58,10 @@ audio, and is not a full application memory benchmark.
 ## Current test distinction
 Actual Rust daemon and CLI compile and the synthetic daemon stream tests
 cover browser-mode routing, explicit selection boundaries, no worker
-admission, unsupported API rejection, and clear. Capability checks and
-unique-owner logic compile against the pinned zbus API. We have not exercised
-a live browser MPRIS session, Apple Music streaming, end-to-end playback,
-200 MB PSS, or the GTK UI in this mode. No credentials or protected media
-are needed for tests. UI redesign is deferred until playback works.
+admission, unsupported API rejection, and clear. The actual MPRIS property decoder and command dispatcher are exercised
+against a synthetic MPRIS service over an anonymous D-Bus peer; no actual
+browser, external service or audio is used. A real session bus cannot be
+started in the restricted cloud environment (named socket bind denied).
+Live browser MPRIS, Apple Music streaming, full playback, total 200 MB PSS
+and actual GTK runtime behavior remain unqualified. No credentials or
+protected media are needed for tests. The owner will direct UI design.

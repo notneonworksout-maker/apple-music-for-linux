@@ -1,4 +1,5 @@
 mod artwork;
+mod browser_controller;
 mod island;
 mod lyrics;
 mod rpc_client;
@@ -324,6 +325,14 @@ fn main() {
 
     let opts_rc = Rc::new(opts);
     app.connect_activate(move |app| {
+        if opts_rc.mode == "browser" {
+            if let Some(window) = app.active_window() {
+                window.present();
+                return;
+            }
+            browser_controller::build(app);
+            return;
+        }
         let mut layout_cfg = LayoutConfig::load();
         if let Some(op) = opts_rc.opacity {
             layout_cfg.window_opacity = op.clamp(0.15, 1.0);
