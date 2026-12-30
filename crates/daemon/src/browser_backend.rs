@@ -101,6 +101,13 @@ fn plan_action(method: &str, params: &Value, flags: &ControlCapabilities,
     Ok(action)
 }
 
+#[derive(Debug)]
+pub(crate) struct BrowserOwnerLost(pub String);
+impl std::fmt::Display for BrowserOwnerLost {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}
+}
+impl std::error::Error for BrowserOwnerLost {}
+
 pub(crate) type BrowserFuture<'a> = Pin<Box<dyn Future<Output=Result<Value>> + Send + 'a>>;
 pub(crate) trait BrowserControl: Send + Sync {
     fn status(&self) -> BrowserFuture<'_>;
@@ -140,9 +147,14 @@ impl BrowserPlayer {
 
     async fn validate_owner(&self) -> Result<()> {
         let dbus = DBusProxy::new(&self.conn).await?;
-        let owner = dbus.get_name_owner(BusName::try_from(self.name.as_str())?).await?;
+        let owner=match dbus.get_name_owner(BusName::try_from(self.name.as_str())?).await {
+            Ok(owner)=>owner,
+            Err(zbus::fdo::Error::NameHasNoOwner(_)|zbus::fdo::Error::ServiceUnknown(_)|zbus::fdo::Error::Disconnected(_))=>
+                return Err(BrowserOwnerLost("Browser media session disappeared; select it again".into()).into()),
+            Err(e)=>return Err(e.into()),
+        };
         if owner.as_str() != self.owner {
-            bail!("Browser media session changed; select it again");
+            return Err(BrowserOwnerLost("Browser media session changed; select it again".into()).into());
         }
         Ok(())
     }
@@ -202,6 +214,7 @@ impl BrowserPlayer {
 
     pub(crate) async fn status(&self) -> Result<Value> {
         let (track, flags, _, _, evidence) = self.snapshot().await?;
+        self.validate_owner().await?;
         let dbus = DBusProxy::new(&self.conn).await?;
         let owner_pid = dbus.get_connection_unix_process_id(BusName::try_from(self.owner.as_str())?).await.ok();
         Ok(json!({"backend":"official_browser", "selected":self.name,
@@ -343,7 +356,11 @@ mod wire_tests {
     }
     #[dbus_interface(name = "org.freedesktop.DBus")]
     impl FixtureBus {
-        fn get_name_owner(&self, _name: &str) -> String { self.owner.lock().unwrap().clone() }
+        fn get_name_owner(&self,_name:&str)->zbus::fdo::Result<String> {
+            let owner=self.owner.lock().unwrap().clone();
+            if owner.is_empty(){Err(zbus::fdo::Error::NameHasNoOwner("Fixture owner unavailable".into()))}
+            else {Ok(owner)}
+        }
         #[dbus_interface(name = "GetConnectionUnixProcessID")]
         fn get_connection_unix_process_id(&self, _name: &str) -> u32 { 42 }
     }
@@ -412,8 +429,11 @@ mod wire_tests {
         assert!(player.command("playback.play",json!({})).await.is_err());
         *f.source.lock().unwrap()="https://music.apple.com/in/album/fixture".into();
         *bus.owner.lock().unwrap()=":1.43".into();
-        assert!(player.status().await.unwrap_err().to_string().contains("changed"));
-        assert!(player.command("playback.play",json!({})).await.is_err());
+        let error=player.status().await.unwrap_err();
+        assert!(error.to_string().contains("changed") && error.is::<BrowserOwnerLost>());
+        assert!(player.command("playback.play",json!({})).await.unwrap_err().is::<BrowserOwnerLost>());
+        *bus.owner.lock().unwrap()=String::new();
+        assert!(player.status().await.unwrap_err().is::<BrowserOwnerLost>());
         assert_eq!(f.commands.lock().unwrap().len(),before);
         drop(server);
     }

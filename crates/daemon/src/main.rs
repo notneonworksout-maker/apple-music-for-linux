@@ -28,7 +28,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Semaphore};
 use backend::BackendStatus;
-use browser_backend::{BrowserControl, BrowserPlayer};
+use browser_backend::{BrowserControl, BrowserPlayer, BrowserOwnerLost};
 use instance::{InstanceLock, SocketLease};
 use worker_connection::WorkerConnection;
 use zbus::{dbus_interface, zvariant::Value as ZValue, ConnectionBuilder, SignalContext};
@@ -128,7 +128,7 @@ impl DaemonState {
             // Never queue controls behind a slow media session: a client
             // can time out or close while waiting, then execute a stale
             // command when the old lock is finally released.
-            let browser = self.browser.try_lock()
+            let mut browser = self.browser.try_lock()
                 .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
             if browser.selecting { return Err(anyhow!("Browser selection in progress")); }
             let selected = browser.player.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
@@ -136,8 +136,12 @@ impl DaemonState {
                 .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
             // Hold the selection guard while dispatching a side-effecting
             // command. A completed clear may never precede an old command.
-            return tokio::time::timeout(std::time::Duration::from_secs(4),
-                selected.command(method, params)).await.map_err(|_| anyhow!("Browser media control timed out"))?;
+            let result=tokio::time::timeout(std::time::Duration::from_secs(4),
+                selected.command(method,params)).await.map_err(|_|anyhow!("Browser media control timed out")).and_then(|v|v);
+            if let Err(error)=&result {
+                if error.is::<BrowserOwnerLost>(){self.retire_browser(&mut browser,error.to_string());}
+            }
+            return result;
         }
         if method.starts_with("playback.") || method.starts_with("api.") || method.starts_with("auth.") {
             let backend = self.backend.read().map(|b| b.clone()).unwrap_or_default();
@@ -177,7 +181,7 @@ impl DaemonState {
             (browser.generation,player,permit)
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(4), player.status()).await;
-        let browser = self.browser.lock().await;
+        let mut browser = self.browser.lock().await;
         if browser.generation != generation {
             return json!({"backend":"official_browser","stale":true,"can_control":false,
                 "error":"Browser selection changed; refresh status","authorization":"browser_managed"});
@@ -190,6 +194,7 @@ impl DaemonState {
                         let reason=e.to_string();
                         if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason.clone());}
                         self.reset_browser_track();
+                        if !snapshot.is_object(){snapshot=json!({"backend":"official_browser"});}
                         snapshot["track"]=Value::Null;
                         snapshot["can_control"]=json!(false);
                         snapshot["error"]=json!(reason);
@@ -198,9 +203,14 @@ impl DaemonState {
                 snapshot
             }
             result => {
+                let owner_lost=matches!(&result,Ok(Err(e)) if e.is::<BrowserOwnerLost>());
                 let reason=match result { Ok(Err(e))=>e.to_string(), _=>"Browser status timed out".into() };
-                if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason.clone());}
-                self.reset_browser_track();
+                if owner_lost {
+                    self.retire_browser(&mut browser,reason.clone());
+                } else {
+                    if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason.clone());}
+                    self.reset_browser_track();
+                }
                 json!({"backend":"official_browser","error":reason,"can_control":false,"authorization":"browser_managed"})
             }
         }
@@ -224,15 +234,29 @@ impl DaemonState {
 
     fn publish_browser_track(&self, track:LiveTrackState) {
         if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Ready;}
-        if let Ok(mut old)=self.track.write(){*old=track.clone();}
-        self.broadcast_event("event.track_state",json!(track));
+        let changed=self.track.write().map(|mut old| {
+            if *old==track {false} else {*old=track.clone();true}
+        }).unwrap_or(false);
+        if changed {self.broadcast_event("event.track_state",json!(track));}
     }
 
     fn reset_browser_track(&self) {
-        if let Ok(mut track)=self.track.write(){
-            *track=LiveTrackState{status:"Stopped".into(),..Default::default()};
-        }
-        self.clear_live_snapshots();
+        let stopped=LiveTrackState{status:"Stopped".into(),..Default::default()};
+        let changed=self.track.write().map(|mut track|{
+            if *track==stopped{false}else{*track=stopped.clone();true}
+        }).unwrap_or(false);
+        self.fft_events.send_if_modified(|value|{
+            if value.is_some(){*value=None;true}else{false}
+        });
+        if changed{self.broadcast_event("event.track_state",json!(stopped));}
+    }
+
+    fn retire_browser(&self,browser:&mut BrowserSelection,reason:String){
+        browser.next_generation();
+        browser.player=None;
+        browser.selecting=false;
+        if let Ok(mut backend)=self.backend.write(){*backend=BackendStatus::Failed(reason);}
+        self.reset_browser_track();
     }
 
     async fn select_browser_with<F>(&self,future:F)->Result<Value>
@@ -1856,6 +1880,81 @@ mod stream_tests {
         assert_ne!(status.await.unwrap()["track"]["title"],"Stale track");
         assert_eq!(state.backend.read().unwrap().label(),"disconnected");
         assert_eq!(state.track.read().unwrap().title,"");
+    }
+
+    struct OwnerLossBrowser {
+        lost: std::sync::atomic::AtomicBool,
+        statuses: std::sync::atomic::AtomicUsize,
+        commands: std::sync::atomic::AtomicUsize,
+    }
+    impl BrowserControl for OwnerLossBrowser {
+        fn status(&self)->browser_backend::BrowserFuture<'_>{
+            Box::pin(async {
+                use std::sync::atomic::Ordering;
+                self.statuses.fetch_add(1,Ordering::SeqCst);
+                if self.lost.load(Ordering::SeqCst){
+                    return Err(browser_backend::BrowserOwnerLost("Fixture owner changed".into()).into());
+                }
+                Ok(json!({"source_confirmed":true,"source_other":false,"can_control":true,
+                    "track":LiveTrackState{title:"Owner Fixture".into(),status:"Playing".into(),..Default::default()}}))
+            })
+        }
+        fn command<'a>(&'a self,_:&'a str,_:Value)->browser_backend::BrowserFuture<'a>{
+            Box::pin(async {
+                use std::sync::atomic::Ordering;
+                self.commands.fetch_add(1,Ordering::SeqCst);
+                if self.lost.load(Ordering::SeqCst){
+                    return Err(browser_backend::BrowserOwnerLost("Fixture owner changed".into()).into());
+                }
+                Ok(json!({"ok":true}))
+            })
+        }
+    }
+    #[tokio::test]
+    async fn permanent_browser_owner_loss_retires_once_on_status_or_command() {
+        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+        for via_command in [false,true]{
+            let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+            let browser=Arc::new(OwnerLossBrowser{lost:AtomicBool::new(false),statuses:AtomicUsize::new(0),commands:AtomicUsize::new(0)});
+            let install=browser.clone();
+            state.select_browser_with(async {Ok(install as Arc<dyn BrowserControl>)}).await.unwrap();
+            let mut events=state.track_events.subscribe();
+            events.borrow_and_update();
+            browser.lost.store(true,Ordering::SeqCst);
+            if via_command {
+                assert!(state.call_worker("playback.next",json!({})).await.is_err());
+            } else {
+                assert!(state.browser_status().await["error"].is_string());
+            }
+            assert!(state.browser.lock().await.player.is_none());
+            assert_eq!(state.backend.read().unwrap().label(),"failed");
+            assert_eq!(state.track.read().unwrap().title,"");
+            assert!(events.has_changed().unwrap());
+            events.borrow_and_update();
+            let status_calls=browser.statuses.load(Ordering::SeqCst);
+            let command_calls=browser.commands.load(Ordering::SeqCst);
+            assert_eq!(state.browser_status().await["selected"],Value::Null);
+            assert!(state.call_worker("playback.next",json!({})).await.is_err());
+            assert_eq!(browser.statuses.load(Ordering::SeqCst),status_calls);
+            assert_eq!(browser.commands.load(Ordering::SeqCst),command_calls);
+            assert!(!events.has_changed().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_browser_snapshots_do_not_wake_event_subscribers() {
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let player=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        state.select_browser_with(async{Ok(player as Arc<dyn BrowserControl>)}).await.unwrap();
+        let mut events=state.track_events.subscribe();
+        events.borrow_and_update();
+        for _ in 0..20{state.browser_status().await;}
+        assert!(!events.has_changed().unwrap());
+        state.clear_browser().await;
+        assert!(events.has_changed().unwrap());
+        events.borrow_and_update();
+        state.clear_browser().await;
+        assert!(!events.has_changed().unwrap());
     }
 
 }

@@ -29,7 +29,7 @@ pub fn daemon_socket_path() -> PathBuf {
 }
 
 /// Live track state streamed from MusicKit JS v3 inside `shell/worker.js`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveTrackState {
     #[serde(default)]
     pub id: String,
