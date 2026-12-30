@@ -950,6 +950,16 @@ async fn handle_client_stream(stream: UnixStream, state: Arc<DaemonState>) {
                     }
                 }
             }
+            "lumen.describe" if state.mode==BackendMode::Browser=>{
+                RpcResponse::ok(id,am_core::frontend::describe_browser(framing::CLIENT_FRAME_LIMIT))
+            }
+            "lumen.status" if state.mode==BackendMode::Browser=>{
+                let browser=state.browser_status().await;
+                RpcResponse::ok(id,json!(am_core::frontend::FrontendSnapshot::from_browser_status(&browser)))
+            }
+            "lumen.describe"|"lumen.status"=>{
+                RpcResponse::err(id,-32000,"Lumen frontend v1 requires the default official-browser backend")
+            }
             "browser.status" if state.mode == BackendMode::Browser => {
                 RpcResponse::ok(id,state.browser_status().await)
             }
@@ -1625,6 +1635,7 @@ mod stream_tests {
             Box::pin(async {
                 Ok(json!({"backend":"official_browser","selected":"org.mpris.MediaPlayer2.firefox.test",
                     "source_confirmed":true,"source_other":false,"can_control":true,"authorization":"browser_managed",
+                    "capabilities":{"play":true,"pause":true,"toggle":true,"stop":true,"next":true,"previous":false,"seek":false,"volume":true},
                     "track":LiveTrackState { title:"Synthetic fixture".into(),status:"Paused".into(),..Default::default() }}))
             })
         }
@@ -1955,6 +1966,39 @@ mod stream_tests {
         events.borrow_and_update();
         state.clear_browser().await;
         assert!(!events.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn versioned_lumen_frontend_contract_through_real_rpc_stream() {
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let (d,c)=UnixStream::pair().unwrap();
+        let handler=tokio::spawn(handle_client_stream(d,state.clone()));
+        let mut client=Peer::new(c);
+        client.send(json!({"jsonrpc":"2.0","id":1,"method":"lumen.describe"})).await;
+        let descriptor=client.response(1).await;
+        assert_eq!(descriptor["result"]["version"],1);
+        assert_eq!(descriptor["result"]["features"]["native_catalog"],false);
+        client.send(json!({"jsonrpc":"2.0","id":2,"method":"lumen.status"})).await;
+        assert_eq!(client.response(2).await["result"]["phase"],"unselected");
+        let fixture=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        let install=fixture.clone();
+        state.select_browser_with(async{Ok(install as Arc<dyn BrowserControl>)}).await.unwrap();
+        client.send(json!({"jsonrpc":"2.0","id":3,"method":"lumen.status"})).await;
+        let ready=client.response(3).await;
+        assert_eq!(ready["result"]["phase"],"ready");
+        assert_eq!(ready["result"]["source"],"apple_page_reported");
+        assert_eq!(ready["result"]["track"]["title"],"Synthetic fixture");
+        assert_eq!(ready["result"]["capabilities"]["play"],true);
+        assert_eq!(ready["result"]["capabilities"]["previous"],false);
+        client.send(json!({"jsonrpc":"2.0","id":4,"method":"browser.clear"})).await;
+        client.response(4).await;
+        client.send(json!({"jsonrpc":"2.0","id":5,"method":"lumen.status"})).await;
+        let cleared=client.response(5).await;
+        assert_eq!(cleared["result"]["phase"],"unselected");
+        assert_eq!(cleared["result"]["track"],Value::Null);
+        assert_eq!(cleared["result"]["capabilities"]["play"],false);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
     }
 
 }

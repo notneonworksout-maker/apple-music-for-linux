@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod config;
 pub mod dsp;
+pub mod frontend;
 pub mod ipc;
 pub mod layout;
 pub mod plugins;
