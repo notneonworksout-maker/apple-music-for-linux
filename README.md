@@ -1,42 +1,55 @@
 # Apple Music for Linux
 
-A native **Rust + GTK4 / libadwaita** Apple Music desktop client and terminal suite for Linux under reliability recovery.
+Native Rust + GTK4 / libadwaita desktop client under reliability recovery.
 
-**Current goal:** reliable legitimate provider-managed playback and controls first; 120–200 MB total steady-state PSS (daemon, GTK, playback engine and children), with a 200 MB budget, then UI polish. Not a verified release or measured memory claim. We are evaluating WebKitGTK as an Electron alternative; official service/decoder compatibility and actual total PSS must pass before selection.
+**Current candidate:** an independent, no-developer-account controller for Apple's official web player. Apple Music sign-in, catalog, queue and actual streaming remain in the supported browser. The default backend does not start Electron or a duplicate media session. It is **not yet a full native streaming replacement**, and live service compatibility is not qualified.
 
-The default no-developer-account backend controls the official Apple Music web player using standard MPRIS and never starts Electron. See [browser mode and limitations](docs/BROWSER-MODE.md). The optional experimental MusicKit worker requires a developer token provisioned by the app owner through [Apple MusicKit](https://developer.apple.com/musickit/), stored locally in config.toml, and normal user authorization. Do not put tokens or private keys into this repository. There is no token scraping, cookie extraction, origin rewriting or CDM verification bypass in the recovery worker; provider-managed audio is not intercepted for DSP. **Actual Apple Music playback remains unqualified.** See [recovery evidence](docs/RECOVERY-BASELINE.md) and [backend rework](docs/PLAYBACK-BACKEND-REWORK.md).
+The resource target is 120–200 MB total measured steady-state PSS, including daemon, GTK, browser/playback engine and all identified children. The target has not been met or measured end-to-end yet. An offline diagnostic of the Rust daemon alone is approximately 6 MiB PSS; this excludes GTK, browser and playback.
 
-## Existing architecture (features under qualification)
-- **`crates/core` (`am-core`):** Shared Unix socket JSON-RPC 2.0 protocol (`worker.sock`, `daemon.sock`), persistent TOML config, 10-band EQ + AutoEQ profiles, `layout.toml` engine, keybind & scrobbler configs.
-- **`crates/theming` (`am-theming`):** 5 built-in themes (*Liquid Glass*, *True OLED*, *Frosted Light*, *visionOS Spatial*, *Warm Vinyl*), Spicetify `color.ini` loader, pure-Rust **Chameleon Mode** album-art color extraction, and live GTK4 CSS generation.
-- **`crates/daemon` (`apple-music-daemon`):** Rust backend owning the single authoritative **MPRIS2** service (`org.mpris.MediaPlayer2.apple_music_linux`), `org.applemusic.Linux.Daemon` D-Bus interface, Discord/Vesktop Unix IPC Rich Presence, bundled SQLite play history (`history.db`), and Last.fm / ListenBrainz scrobbling.
-- **`shell/` (`worker.js` + `worker.html`):** Experimental provider-managed MusicKit JS worker. Requests HIGH quality; actual stream bitrate unknown. Standard user authorization popup, no audio interception. Custom DSP/FFT disabled for provider-managed audio pending a supported capability.
-- **`crates/ui` (`apple-music-ui`):** Native Rust GTK4 + libadwaita UI featuring a strict 84px 3-column `CenterBox` player bar, `160×160` artwork card grids with hover play overlays, `Ctrl+K` Command Palette, Apple TTML + LRCLIB synced lyrics, live FFT visualizer, 4 switchable layouts (`apple-clean`, `spotify-dense`, `focus-lyrics`, `minimal-tiling`), and Hyprland `--mode=island` (`gtk4-layer-shell`).
-- **`crates/cli` (`amctl`) & `crates/tui` (`am-tui`):** Scriptable CLI (`status --json`, `waybar`, `search --play`, `eq`, `theme`, `stats`, `export --format json|m3u|csv`) and `ratatui` keyboard-driven TUI with Vim keybindings and live FFT visualizer.
-- **`gnome-extension/`:** Expressive GNOME Shell top-bar pill (mini album-art thumbnail, animated equalizer bars, scrolling marquee) with a native iOS-style Now Playing popover over D-Bus.
+The owner will direct visual design after functionality is qualified. A small stock GTK controller is provided only to validate real operations. The earlier UI and experimental authorized-provider integration are preserved, but their advanced features are not claimed in default browser mode.
 
-## Build & Install (Fedora / Linux)
+## Build the browser-control candidate (Fedora / Linux)
 
-### 1. System Dependencies (Fedora)
-```bash
-sudo dnf install -y gtk4-devel libadwaita-devel gtk4-layer-shell-devel
-```
-
-### 2. Build Rust Workspace & Headless Widevine Worker
-```bash
-cargo build --release
-cd shell && npm install && cd ..
+```sh
+sudo dnf install gtk4-devel libadwaita-devel gtk4-layer-shell-devel
+cargo build --release --locked -p apple-music-daemon -p apple-music-ui -p amctl
 ./scripts/install-local.sh
 ```
 
-### 3. Usage
-```bash
-apple-music-daemon --backend=browser      # Recovery backend, no Electron
-amctl browser open                       # Open Apple's official web player
-amctl browser list                       # List exact browser media sessions
-# Explicitly select a listed browser with amctl browser select NAME --confirm
-apple-music-ui --mode=island --edge=top   # Hyprland Dynamic Island pill
-am-tui                                    # Vim-keybound terminal client
-amctl status --json                       # Scriptable CLI / Waybar JSON (`amctl waybar`)
-./scripts/check-ram.sh --interval 1       # Full process-tree PSS/RSS and CPU sample
+No npm/Electron worker installation is required for this default mode. The local install script writes under the user's home and is not needed for cloud tests.
+
+Launch `apple-music-linux` or run the daemon and controller manually:
+
+```sh
+apple-music-daemon --backend=browser
+apple-music-ui --mode=browser
 ```
+
+The functional GTK controller opens the official site on explicit request, discovers supported browser media sessions, requires the user to confirm the active session, and controls only supported standard MPRIS operations. If the browser does not report an Apple Music media URL, the UI marks the selection as unverified. If a different page is reported or the D-Bus owner changes, commands fail closed. The browser continues to own playback when the controller is cleared.
+
+CLI equivalent:
+
+```sh
+amctl browser open
+amctl browser list
+# Replace NAME with the exact listed session and confirm it is Apple Music.
+amctl browser select NAME --confirm
+amctl browser status
+amctl toggle
+amctl browser clear
+```
+
+## Verify and measure
+
+```sh
+./scripts/verify-recovery.sh
+apple-music-daemon --diagnostic-no-session
+# On safe, repaired hardware after selecting the browser and starting authorized playback:
+./scripts/check-ram.sh --browser-pid PID --interval 2 --qualify-samples 30 --json
+```
+
+See [browser mode and limitations](docs/BROWSER-MODE.md), [recovery baseline](docs/RECOVERY-BASELINE.md), [backend architecture](docs/PLAYBACK-BACKEND-REWORK.md) and [change log](CHANGELOG.md).
+
+## Optional provider integration
+
+The preserved experimental MusicKit worker requires an app-owned developer token provisioned through [Apple MusicKit](https://developer.apple.com/musickit/), normal user authorization, and a compatible supported media runtime. It is disabled by default. Never commit developer tokens, private keys or user credentials. Provider-dependent native catalog/library, DSP, FFT, lyrics, advanced layouts, integrations and queue features must be separately qualified rather than treated as functional in browser mode. The current cloud environment has no functioning graphical browser session; no live Apple Music stream has been tested.
