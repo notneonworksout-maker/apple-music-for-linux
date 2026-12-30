@@ -1,0 +1,225 @@
+//! No developer-account backend: explicitly selected browser media controls.
+//! Apple Music streams only in the provider's official browser page. This
+//! adapter uses standard MPRIS, never private browser data or service APIs.
+use am_core::ipc::LiveTrackState;
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use zbus::{Connection, Proxy, fdo::{DBusProxy, PropertiesProxy},
+    names::{BusName, InterfaceName}, zvariant::{OwnedValue, OwnedObjectPath}};
+
+const PREFIX: &str = "org.mpris.MediaPlayer2.";
+const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const PATH: &str = "/org/mpris/MediaPlayer2";
+const OWN_NAME: &str = "org.mpris.MediaPlayer2.apple_music_linux";
+
+fn browser_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(PREFIX) else { return false };
+    let first = rest.split('.').next().unwrap_or("").to_ascii_lowercase();
+    name != OWN_NAME && matches!(first.as_str(), "firefox" | "chromium" | "chrome" |
+        "google-chrome" | "brave" | "zen" | "vivaldi" | "microsoft-edge" |
+        "librewolf" | "waterfox" | "floorp" | "firefox-esr")
+}
+
+/// No names from arbitrary players and no media metadata until the user chooses one.
+pub(crate) async fn list_browsers() -> Result<Vec<String>> {
+    let conn = Connection::session().await?;
+    let dbus = DBusProxy::new(&conn).await?;
+    let mut names = dbus.list_names().await?.into_iter()
+        .map(|n| n.to_string()).filter(|n| browser_name(n)).collect::<Vec<_>>();
+    names.sort();
+    Ok(names)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceEvidence {
+    ApplePage,
+    BrowserSelectionOnly,
+    OtherPage,
+}
+
+fn source_evidence(url: &str) -> SourceEvidence {
+    if url.is_empty() { return SourceEvidence::BrowserSelectionOnly; }
+    match reqwest::Url::parse(url) {
+        Ok(parsed) if parsed.scheme() == "https" &&
+            parsed.host_str().map(|h| h.eq_ignore_ascii_case("music.apple.com")).unwrap_or(false)
+            => SourceEvidence::ApplePage,
+        _ => SourceEvidence::OtherPage,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ControlCapabilities {
+    control: bool,
+    play: bool,
+    pause: bool,
+    next: bool,
+    previous: bool,
+    seek: bool,
+}
+#[derive(Debug)]
+enum Action {
+    Method(&'static str),
+    Volume(f64),
+    Position(OwnedObjectPath, i64),
+}
+
+fn plan_action(method: &str, params: &Value, flags: &ControlCapabilities,
+               track_id: Option<&OwnedObjectPath>, duration: f64, playing: bool,
+               evidence: SourceEvidence) -> Result<Action> {
+    if evidence == SourceEvidence::OtherPage {
+        bail!("Selected browser reports a non-Apple-Music media URL; choose the Apple Music player");
+    }
+    if !flags.control { bail!("Selected browser player does not allow media controls"); }
+    let action = match method {
+        "playback.play" if flags.play => Action::Method("Play"),
+        "playback.pause" if flags.pause => Action::Method("Pause"),
+        "playback.toggle" if (playing && flags.pause) || (!playing && flags.play) => Action::Method("PlayPause"),
+        "playback.stop" => Action::Method("Stop"),
+        "playback.next" if flags.next => Action::Method("Next"),
+        "playback.previous" if flags.previous => Action::Method("Previous"),
+        "playback.set_volume" => {
+            let v = params.get("volume").and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .ok_or_else(|| anyhow!("Volume must be between 0 and 1"))?;
+            Action::Volume(v)
+        }
+        "playback.seek" if flags.seek => {
+            let id = track_id.ok_or_else(|| anyhow!("No seekable track is reported"))?;
+            let pos = params.get("position_secs").and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0 && duration > 0.0 && *v <= duration)
+                .ok_or_else(|| anyhow!("Position outside reported track duration"))?;
+            if pos > i64::MAX as f64 / 1_000_000.0 {
+                bail!("Seek position too large");
+            }
+            Action::Position(id.clone(), (pos * 1_000_000.0).round() as i64)
+        }
+        _ => bail!("Command unsupported by the selected official-browser media player"),
+    };
+    Ok(action)
+}
+
+pub(crate) struct BrowserPlayer {
+    conn: Connection,
+    name: String,
+    owner: String,
+}
+
+impl BrowserPlayer {
+    pub(crate) async fn select(name: &str, confirmed: bool) -> Result<Self> {
+        if !confirmed { bail!("Explicitly confirm the chosen browser is playing Apple Music"); }
+        if !browser_name(name) { bail!("Choose an exact browser MPRIS name from browser.list"); }
+        let conn = Connection::session().await?;
+        let dbus = DBusProxy::new(&conn).await?;
+        let owner = dbus.get_name_owner(BusName::try_from(name)?).await?.to_string();
+        let this = Self { conn, name: name.to_string(), owner };
+        // Verify the selected service speaks the expected MPRIS interface.
+        let (_, _, _, _, evidence) = this.snapshot().await?;
+        if evidence == SourceEvidence::OtherPage {
+            bail!("Selected player reports a different media page");
+        }
+        Ok(this)
+    }
+
+    async fn validate_owner(&self) -> Result<()> {
+        let dbus = DBusProxy::new(&self.conn).await?;
+        let owner = dbus.get_name_owner(BusName::try_from(self.name.as_str())?).await?;
+        if owner.as_str() != self.owner {
+            bail!("Browser media session changed; select it again");
+        }
+        Ok(())
+    }
+
+    async fn snapshot(&self) -> Result<(LiveTrackState, ControlCapabilities, Option<OwnedObjectPath>, f64, SourceEvidence)> {
+        // Read and send to the unique owner, not a potentially recycled name.
+        self.validate_owner().await?;
+        let props = PropertiesProxy::builder(&self.conn).destination(self.owner.as_str())?
+            .path(PATH)?.build().await?.get_all(InterfaceName::try_from(PLAYER)?).await?;
+        let text = |key: &str| props.get(key).and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string();
+        let flag = |key: &str| props.get(key).and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
+        let metadata: HashMap<String, OwnedValue> = props.get("Metadata").cloned()
+            .and_then(|v| HashMap::try_from(v).ok()).unwrap_or_default();
+        let field = |key: &str| metadata.get(key).and_then(|v| <&str>::try_from(v).ok())
+            .unwrap_or("").chars().take(4096).collect::<String>();
+        let id = metadata.get("mpris:trackid").cloned().and_then(|v| OwnedObjectPath::try_from(v).ok());
+        let length = metadata.get("mpris:length").and_then(|v| i64::try_from(v).ok()).unwrap_or(0).max(0) as f64 / 1_000_000.0;
+        let position = props.get("Position").and_then(|v| i64::try_from(v).ok()).unwrap_or(0).max(0) as f64 / 1_000_000.0;
+        let volume = props.get("Volume").and_then(|v| f64::try_from(v).ok()).filter(|v| v.is_finite()).unwrap_or(1.0);
+        let artists = metadata.get("xesam:artist").cloned().and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default();
+        let evidence = source_evidence(&field("xesam:url"));
+        let track = LiveTrackState {
+            id: id.as_ref().map(|v| v.to_string()).unwrap_or_default(),
+            title: field("xesam:title"),
+            artist: artists.join(", ").chars().take(4096).collect(),
+            album: field("xesam:album"),
+            artwork_url: String::new(), // no artwork fetch or private browser storage
+            duration_secs: length,
+            position_secs: position,
+            status: match text("PlaybackStatus").as_str() {
+                "Playing" => "Playing", "Paused" => "Paused", _ => "Stopped"
+            }.into(),
+            volume, shuffle: flag("Shuffle"), repeat: text("LoopStatus"), bitrate: 0,
+        };
+        let flags = ControlCapabilities {
+            control: flag("CanControl"), play: flag("CanPlay"), pause: flag("CanPause"),
+            next: flag("CanGoNext"), previous: flag("CanGoPrevious"), seek: flag("CanSeek")
+        };
+        Ok((track, flags, id, length, evidence))
+    }
+
+    pub(crate) async fn status(&self) -> Result<Value> {
+        let (track, flags, _, _, evidence) = self.snapshot().await?;
+        Ok(json!({"backend":"official_browser", "selected":self.name,
+            "source_confirmed":evidence==SourceEvidence::ApplePage,
+            "source_other":evidence==SourceEvidence::OtherPage,
+            "can_control":flags.control && evidence!=SourceEvidence::OtherPage,
+            "track":track,"authorization":"browser_managed"}))
+    }
+
+    pub(crate) async fn command(&self, method: &str, params: Value) -> Result<Value> {
+        let (track, flags, id, duration, evidence) = self.snapshot().await?;
+        let command = plan_action(method, &params, &flags, id.as_ref(), duration,
+                                  track.status == "Playing", evidence)?;
+        self.validate_owner().await?;
+        let proxy = Proxy::new(&self.conn, self.owner.as_str(), PATH, PLAYER).await?;
+        match command {
+            Action::Method(name) => { let _: () = proxy.call(name, &()).await?; }
+            Action::Volume(value) => proxy.set_property("Volume", value).await?,
+            Action::Position(id, micros) => { let _: () = proxy.call("SetPosition", &(id, micros)).await?; }
+        }
+        Ok(json!({"ok":true,"backend":"official_browser","source_confirmed":evidence==SourceEvidence::ApplePage}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_exact_browser_names_are_candidates() {
+        assert!(browser_name("org.mpris.MediaPlayer2.firefox.instance123"));
+        assert!(browser_name("org.mpris.MediaPlayer2.chromium.instance42"));
+        assert!(!browser_name(OWN_NAME));
+        assert!(!browser_name("org.mpris.MediaPlayer2.spotify"));
+        assert!(!browser_name("org.mpris.MediaPlayer2.fakefirefox"));
+    }
+    #[test]
+    fn origin_evidence_is_exact_and_a_user_selection_is_not_a_verified_source() {
+        assert_eq!(source_evidence("https://music.apple.com/in/browse"), SourceEvidence::ApplePage);
+        assert_eq!(source_evidence(""), SourceEvidence::BrowserSelectionOnly);
+        assert_eq!(source_evidence("https://music.apple.com.evil.example"), SourceEvidence::OtherPage);
+        assert_eq!(source_evidence("file:///tmp/a"), SourceEvidence::OtherPage);
+    }
+    #[test]
+    fn capability_checked_actions_are_standard_mpris_only() {
+        let flags = ControlCapabilities { control:true, play:true, pause:true, next:true, previous:false, seek:true };
+        assert!(matches!(plan_action("playback.play",&json!({}),&flags,None,60.0,false,SourceEvidence::ApplePage).unwrap(),Action::Method("Play")));
+        assert!(plan_action("playback.previous",&json!({}),&flags,None,60.0,false,SourceEvidence::ApplePage).is_err());
+        assert!(plan_action("api.library",&json!({}),&flags,None,60.0,false,SourceEvidence::ApplePage).is_err());
+        assert!(plan_action("playback.play",&json!({}),&flags,None,60.0,false,SourceEvidence::OtherPage).is_err());
+        assert!(matches!(plan_action("playback.set_volume",&json!({"volume":0.5}),&flags,None,60.0,false,SourceEvidence::BrowserSelectionOnly).unwrap(),Action::Volume(v) if v==0.5));
+        assert!(plan_action("playback.set_volume",&json!({"volume":2}),&flags,None,60.0,false,SourceEvidence::BrowserSelectionOnly).is_err());
+        let id=OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/track/1").unwrap();
+        assert!(matches!(plan_action("playback.seek",&json!({"position_secs":3}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).unwrap(),Action::Position(_,3_000_000)));
+        assert!(plan_action("playback.seek",&json!({"position_secs":61}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).is_err());
+    }
+}

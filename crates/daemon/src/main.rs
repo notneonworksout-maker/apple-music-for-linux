@@ -5,6 +5,7 @@ mod worker_connection;
 mod instance;
 mod backend;
 mod shutdown;
+mod browser_backend;
 
 use am_core::config::AppConfig;
 use am_core::dsp::{builtin_dsp_presets, DspConfig, EQ_FREQUENCIES};
