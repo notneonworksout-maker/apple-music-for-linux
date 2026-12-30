@@ -76,7 +76,7 @@ fn worker(rx:mpsc::Receiver<TimedRequest>,tx:SyncSender<Update>){
 #[serde(default)]
 struct LumenPrefs{local_profile:String,motion:Motion,archive_view:ArchiveView,tape_label:String,tape_side:String}
 impl Default for LumenPrefs{
-    fn default()->Self{Self{local_profile:"Lumen listener".into(),motion:Motion::Full,archive_view:ArchiveView::Shelf,tape_label:"Nocturne FM".into(),tape_side:"A · STEREO".into()}}
+    fn default()->Self{Self{local_profile:"Lumen listener".into(),motion:Motion::Economy,archive_view:ArchiveView::Shelf,tape_label:"Nocturne FM".into(),tape_side:"A · STEREO".into()}}
 }
 fn prefs_path()->std::path::PathBuf{am_core::config::AppConfig::config_dir().join("lumen-ui-v1.json")}
 fn load_prefs(model:&mut Model){
@@ -84,9 +84,9 @@ fn load_prefs(model:&mut Model){
     let mut raw=String::new();
     if std::fs::File::open(prefs_path()).and_then(|f|f.take(16_385).read_to_string(&mut raw)).is_ok()&&raw.len()<=16_384{
         if let Ok(prefs)=serde_json::from_str::<LumenPrefs>(&raw){
-            model.local_profile=prefs.local_profile.chars().take(40).collect();
+            model.local_profile=prefs.local_profile.chars().filter(|c|!c.is_control()).take(40).collect();
             model.motion=prefs.motion;model.archive_view=prefs.archive_view;
-            model.tape_label=prefs.tape_label.chars().take(52).collect();model.tape_side=prefs.tape_side.chars().take(40).collect();
+            model.tape_label=prefs.tape_label.chars().filter(|c|!c.is_control()).take(52).collect();model.tape_side=prefs.tape_side.chars().filter(|c|!c.is_control()).take(40).collect();
         }
     }
 }
@@ -337,6 +337,24 @@ pub(crate) fn build(app:&adw::Application){
             if (key==gdk::Key::k||key==gdk::Key::K)&&modifiers.contains(gdk::ModifierType::CONTROL_MASK){
                 edit_archive_or_tape(&area,model.clone(),false);return glib::Propagation::Stop
             }
+            if key==gdk::Key::Left||key==gdk::Key::Right{
+                let chosen=focus.borrow().clone().filter(|a|hits.borrow().iter().any(|h|h.enabled&&&h.action==a));
+                let delta=if key==gdk::Key::Left{-1.0}else{1.0};
+                let mut m=model.borrow_mut();
+                if let Some(action)=chosen{
+                    if m.ready()&&matches!(action,Action::Volume(_)|Action::VolumeDial)&&m.status.capabilities.volume{
+                        if let Some(t)=m.status.track.as_ref(){let volume=(t.volume+delta*0.05).clamp(0.0,1.0);control(&tx,"playback.set_volume",json!({"volume":volume}),&mut m);}
+                        area.queue_draw();return glib::Propagation::Stop
+                    }
+                    if m.ready()&&matches!(action,Action::Seek(_))&&m.status.capabilities.seek{
+                        if let Some(t)=m.status.track.as_ref().filter(|t|!t.id.is_empty()&&t.duration_secs>0.0){
+                            let params=json!({"position_secs":(t.position_secs+delta*5.0).clamp(0.0,t.duration_secs),"expected_track_id":t.id});
+                            control(&tx,"playback.seek",params,&mut m);
+                        }
+                        area.queue_draw();return glib::Propagation::Stop
+                    }
+                }
+            }
             if key==gdk::Key::Return||key==gdk::Key::KP_Enter{
                 let chosen=focus.borrow().clone().filter(|a|hits.borrow().iter().any(|h|h.enabled&&&h.action==a));
                 if let Some(action)=chosen{
@@ -344,7 +362,7 @@ pub(crate) fn build(app:&adw::Application){
                         Action::EditProfile=>edit_profile(&area,model.clone()),
                         Action::EditTape=>edit_archive_or_tape(&area,model.clone(),true),
                         Action::SearchArchive=>edit_archive_or_tape(&area,model.clone(),false),
-                        Action::Volume(_)|Action::VolumeDial|Action::Seek(_)=>{model.borrow_mut().feedback="Use the mouse for this control, or arrows for track navigation.".into();},
+                        Action::Volume(_)|Action::VolumeDial|Action::Seek(_)=>{model.borrow_mut().feedback="Use left/right arrows to adjust this control.".into();},
                         _=>request_action(&action,0.0,0.0,&mut model.borrow_mut(),&tx),
                     }
                     area.queue_draw();ensure_ticks(&area,model.clone(),running.clone());return glib::Propagation::Stop
