@@ -542,7 +542,7 @@ async fn emit_mpris_changes(state: &Arc<DaemonState>) {
 async fn handle_worker_stream(stream: UnixStream, state: Arc<DaemonState>) {
     if state.mode != BackendMode::Provider { return; }
     let (read_half, mut write_half) = stream.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::channel::<String>(worker_connection::MAX_OUTGOING);
     let worker_conn = Arc::new(WorkerConnection::new(tx));
 
     {

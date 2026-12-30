@@ -8,9 +8,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 type Pending = HashMap<u64, oneshot::Sender<RpcResponse>>;
 const MAX_PENDING: usize = 256;
+pub(crate) const MAX_OUTGOING: usize = 32;
 
 pub(crate) struct WorkerConnection {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<String>,
     pending: Mutex<Pending>,
     next_id: AtomicU64,
     closed: watch::Sender<bool>,
@@ -29,7 +30,7 @@ impl Drop for PendingGuard<'_> {
 }
 
 impl WorkerConnection {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+    pub(crate) fn new(tx: mpsc::Sender<String>) -> Self {
         Self {
             tx,
             pending: Mutex::new(HashMap::new()),
@@ -74,9 +75,12 @@ impl WorkerConnection {
             pending.insert(id, resp_tx);
             // Serialize channel publication with close so a retired worker
             // cannot receive a newly accepted request after its close.
-            if self.tx.send(line).is_err() {
+            if let Err(error) = self.tx.try_send(line) {
                 pending.remove(&id);
-                return Err(anyhow!("Headless audio worker disconnected"));
+                return match error {
+                    mpsc::error::TrySendError::Full(_) => Err(anyhow!("Worker outgoing queue full")),
+                    mpsc::error::TrySendError::Closed(_) => Err(anyhow!("Headless audio worker disconnected")),
+                };
             }
         }
         let _guard = PendingGuard { connection: self, id };
@@ -95,11 +99,15 @@ impl WorkerConnection {
     }
 
     pub(crate) fn notify(&self, method: &str, params: Value) {
-        if *self.closed.borrow() {
-            return;
-        }
+        let mut pending = self.lock_pending();
+        if *self.closed.borrow() { return; }
         if let Ok(line) = serde_json::to_string(&RpcRequest::notification(method, params)) {
-            let _ = self.tx.send(line);
+            // A full queue means the worker can't keep up. Retire it rather
+            // than silently losing a configuration or shutdown notification.
+            if self.tx.try_send(line).is_err() {
+                self.closed.send_replace(true);
+                pending.clear();
+            }
         }
     }
 }
@@ -113,7 +121,7 @@ mod tests {
 
     #[tokio::test]
     async fn disconnect_fails_pending_immediately_and_rejects_new_calls() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(MAX_OUTGOING);
         let conn = Arc::new(WorkerConnection::new(tx));
         let worker = conn.clone();
         let task = tokio::spawn(async move { worker.call("synthetic", json!({})).await });
@@ -129,7 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_removes_pending_and_response_id_replay_is_harmless() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(MAX_OUTGOING);
         let conn = Arc::new(WorkerConnection::new(tx));
         let worker = conn.clone();
         let task = tokio::spawn(async move { worker.call("synthetic", json!({})).await });
@@ -151,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_is_bounded_and_close_notifies_reader() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(MAX_OUTGOING);
         let conn = WorkerConnection::new(tx);
         let mut closed = conn.subscribe_closed();
         for id in 1000..1000 + MAX_PENDING as u64 {
@@ -164,4 +172,22 @@ mod tests {
         assert!(*closed.borrow());
         assert!(conn.lock_pending().is_empty());
     }
+    #[tokio::test]
+    async fn bounded_outgoing_queue_is_fail_fast_and_notification_retires_stalled_worker() {
+        let (tx,mut rx)=mpsc::channel(MAX_OUTGOING);
+        let conn=WorkerConnection::new(tx);
+        for _ in 0..MAX_OUTGOING {
+            conn.notify("fixture",json!({}));
+        }
+        let error=conn.call("fixture",json!({})).await.unwrap_err().to_string();
+        assert!(error.contains("queue full"));
+        assert!(conn.lock_pending().is_empty());
+        conn.notify("fixture",json!({}));
+        assert!(*conn.subscribe_closed().borrow());
+        assert!(conn.call("fixture",json!({})).await.is_err());
+        let mut messages=0;
+        while rx.try_recv().is_ok() { messages+=1; }
+        assert_eq!(messages,MAX_OUTGOING);
+    }
+
 }
