@@ -53,3 +53,30 @@ playback access while fixing unrelated infrastructure.
 Test commands: `python3 -B -m unittest discover -s tests -p 'test_memory_profile.py' -v`
 and `node --test tests/test-rpc-router.cjs tests/test-fft-idle.cjs`.
 15 passed, 1 explicitly skipped due cloud socket restrictions.
+
+## Additional first-pass implementation
+- Official Rust 1.101 toolchain verified and installed in cloud only; the
+  real Rust daemon and dependencies compile with the checked-in lockfile.
+  Worker connection holds at most 256 pending calls, removes canceled or
+  timed-out calls, immediately fails pending calls on connection loss and
+  permits only one authoritative reader. Separate backend readiness gates
+  actual playback/API commands. Actual production stream handlers passed
+  two anonymous Unix socketpair scenarios: backend initializing rejects
+  playback, ready forwards and returns synthetic result, disconnect fails
+  pending request and clears status; second worker cannot displace first.
+- Graceful MPRIS/Ctrl+C/SIGTERM shutdown path replaces immediate exit.
+  Exclusive daemon lock and exact inode-owned socket cleanup, consistent
+  per-UID fallback path. Actual daemon unit tests verify duplicate lock
+  exclusion and refusing to destroy regular files/symlinks. Real socket
+  listen on cloud is restricted; socketpair tests are not a process launch.
+- Provider-managed playback path no longer intercepts the media element,
+  scrapes a developer token, extracts sign-in cookies or rewrites origin/
+  response headers. It uses a legitimately provisioned developer token and
+  official authorize() interface, with mocked controls. No audio access
+  has occurred. Missing configuration reports failure rather than pretending
+  the backend is ready. Bounded latest readiness snapshots replay after
+  daemon reconnection; no commands or tokens are replayed.
+- WebKitGTK 2.54.3 and GTK 4.18.6 native runtime libraries downloaded to
+  cloud-only sysroot; actual version preflight compiled/ran, display absent
+  (exit 77), so EME/service compatibility and live resource cost are unknown.
+  GTK UI qualification is deferred per owner: main function first.
