@@ -80,3 +80,14 @@ and `node --test tests/test-rpc-router.cjs tests/test-fft-idle.cjs`.
   cloud-only sysroot; actual version preflight compiled/ran, display absent
   (exit 77), so EME/service compatibility and live resource cost are unknown.
   GTK UI qualification is deferred per owner: main function first.
+- Actual Rust daemon stream tests passed, including readiness rejection,
+  synthetic playback toggle request/response, pending failure on disconnect,
+  and second-worker exclusion. An anonymous Unix socketpair is permitted in
+  cloud; creating an externally listening Unix socket is not, so the real
+  process-level startup integration remains separate from this evidence.
+- UI subscriber path now keeps latest track and FFT snapshots in watch
+  channels; the per-client control/reply FIFO is bounded to 32 messages.
+  On control lag or write timeout, terminate the stream and let clients
+  resubscribe. Actual anonymous stream test flooded 10,000 track plus
+  10,000 FFT events, received only last snapshots plus subscription reply,
+  and then still received a control event. No live CPU or total PSS figure.
