@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local playback engine capability probe</title>
+<style>body{font:16px system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem}pre{white-space:pre-wrap;background:#eee;color:#111;padding:1rem}</style>
+<h1>Playback engine capability probe</h1>
+<p>Local capabilities only. No media requests, license requests or credentials.</p>
+<button id="check">Check capabilities</button>
+<pre id="output">Not checked.</pre>
+<script>
+'use strict';
+document.getElementById('check').addEventListener('click', async () => {
+  const out = document.getElementById('output');
+  const audio = document.createElement('audio');
+  const mime = 'audio/mp4; codecs="mp4a.40.2"';
+  const report = {
+    secureContext: window.isSecureContext,
+    aacMediaElement: audio.canPlayType(mime) || 'unsupported',
+    aacMediaSource: typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(mime),
+    encryptedMediaApi: typeof navigator.requestMediaKeySystemAccess === 'function',
+    keySystemCapability: 'not queried',
+    conclusion: 'Capability only. No subscription, service, license or playback verification.'
+  };
+  if (report.secureContext && report.encryptedMediaApi) {
+    try {
+      // Standard EME capability query only: do not create keys, sessions, or
+      // license requests. No content is accessed.
+      await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+        initDataTypes: ['cenc'],
+        audioCapabilities: [{ contentType: mime }],
+        sessionTypes: ['temporary'],
+        persistentState: 'not-allowed'
+      }]);
+      report.keySystemCapability = 'advertised by this runtime';
+    } catch (e) {
+      report.keySystemCapability = 'unsupported or unavailable (' + e.name + ')';
+    }
+  }
+  out.textContent = JSON.stringify(report, null, 2);
+});
+</script>
+</html>
