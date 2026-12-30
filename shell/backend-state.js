@@ -10,6 +10,7 @@ class BackendSnapshot {
     this.track = null;
   }
   record(method, params = {}) {
+    if (!params || typeof params !== 'object') return;
     if (method === 'event.backend_state' &&
         ['initializing', 'failed'].includes(params.state)) {
       this.reset();

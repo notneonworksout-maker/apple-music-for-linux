@@ -549,7 +549,9 @@
 
   window.addEventListener('DOMContentLoaded', () => {
     initMusicKit().catch((err) => {
-      const reason = `MusicKit init failed: ${err.message || err}`;
+      const reason = err && err.message === 'Missing Apple Music developer token'
+        ? 'Missing Apple Music developer token'
+        : 'MusicKit initialization failed; check the supported runtime and developer configuration.';
       emit('event.backend_state', { state: 'failed', reason });
       emit('event.error', { message: reason });
     });
