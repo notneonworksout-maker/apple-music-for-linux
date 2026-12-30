@@ -135,10 +135,12 @@ fn edit_archive_or_tape(area:&DrawingArea,model:Rc<RefCell<Model>>,tape:bool){
     let body=dialog.content_area();body.set_spacing(10);body.set_margin_start(16);body.set_margin_end(16);body.set_margin_top(12);body.set_margin_bottom(12);
     let label=gtk4::Label::new(Some(if tape{"These labels are saved on this device only."}else{"Search the fictional reference collection by title, artist or media type. Apple Music catalog search stays in the official browser."}));
     label.set_wrap(true);body.append(&label);
-    let first=gtk4::Entry::new();first.set_max_length(if tape{52}else{128});first.set_text(if tape{&model.borrow().tape_label}else{&model.borrow().archive_query});body.append(&first);
+    let first=gtk4::Entry::new();first.set_max_length(if tape{52}else{128});
+    let initial=if tape{model.borrow().tape_label.clone()}else{model.borrow().archive_query.clone()};
+    first.set_text(&initial);body.append(&first);
     let second=gtk4::Entry::new();second.set_max_length(40);
     if tape{second.set_text(&model.borrow().tape_side);body.append(&second);}
-    let area=area.clone();
+    let area=area.clone();let focus_entry=first.clone();
     dialog.connect_response(move|dialog,response|{
         if response==gtk4::ResponseType::Accept{
             let mut m=model.borrow_mut();
@@ -154,7 +156,7 @@ fn edit_archive_or_tape(area:&DrawingArea,model:Rc<RefCell<Model>>,tape:bool){
         }
         dialog.close();
     });
-    dialog.present();first.grab_focus();
+    dialog.present();focus_entry.grab_focus();
 }
 
 fn volume_from_dial(x:f64,y:f64)->Option<f64>{
