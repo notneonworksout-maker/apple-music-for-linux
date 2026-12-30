@@ -51,6 +51,19 @@ include other tabs; report separately and compare a controlled browser-only
 baseline for incremental cost. Without an explicit recognized browser PID
 the report is **native app scope only**, not an end-to-end measurement.
 Never exclude the browser to assert the 120–200 MB hard target.
+A sustained, read-only memory gate (30 snapshots, every two seconds) is:
+```sh
+scripts/check-ram.sh --browser-pid <browser_owner_pid> --interval 2 --qualify-samples 30 --json
+```
+The gate requires complete PSS for the daemon, GTK UI and identified browser
+tree at every sample, no optional audio worker, and peak <= 200 decimal MB.
+Missing/recycled browser identity, unavailable PSS, missing native component,
+or budget exceedance fails the gate. Measure a fresh isolated browser profile
+with no other tabs as well as normal usage; the observed browser subtree is
+not a proof of every independently reparented browser helper. The command
+does not start playback, change settings, or validate media fidelity.
+On the owner's machine, wait until the cooling hardware is repaired before
+running any runtime qualification.
 For offline native daemon only, `apple-music-daemon --diagnostic-no-session`
 reports process PSS/RSS/thread count with no sockets, browser, account or
 audio, and is not a full application memory benchmark.

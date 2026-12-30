@@ -64,6 +64,21 @@ class TestProfile(unittest.TestCase):
         result = m.report(ps,root,browser_pid=22)
         self.assertEqual(result["browser_root_pid"],20)
         self.assertEqual(result["process_count"],4)
+    def test_qualification_requires_daemon_ui_browser_and_complete_pss(self):
+        ps={10:proc(10,1,["apple-music-daemon"],pss=5000),
+            11:proc(11,1,["apple-music-ui"],pss=35000),
+            20:proc(20,1,["firefox"],pss=95000)}
+        report=m.report(ps,root,browser_pid=20)
+        qualified=m.qualify_reports([report,report])
+        self.assertTrue(qualified["within_budget"])
+        self.assertEqual(qualified["peak_pss_bytes"],135000*1024)
+        self.assertFalse(m.qualify_reports([report],budget_mb=120)["within_budget"])
+        missing=m.report({pid:p for pid,p in ps.items() if pid!=11},root,browser_pid=20)
+        self.assertFalse(m.qualify_reports([report,missing])["within_budget"])
+        unknown=m.report({**ps,20:proc(20,1,["firefox"],pss=None)},root,browser_pid=20)
+        self.assertFalse(m.qualify_reports([report,unknown])["within_budget"])
+        self.assertFalse(m.qualify_reports([])["within_budget"])
+
     def test_missing_pss_not_replaced_by_rss(self):
         ps = {10: proc(10, 1, ["apple-music-daemon"], pss=None),
               11: proc(11, 10, ["electron", "--type=renderer"], pss=300)}

@@ -222,19 +222,69 @@ def human(result):
               + ("" if result["cpu_complete"] else " known only (process churn or incomplete)"))
 
 
+def qualify_reports(reports, budget_mb=200):
+    """Check the identified desktop+browser process tree, never playback quality."""
+    budget_bytes = budget_mb * 1_000_000
+    failures = []
+    for i, result in enumerate(reports, 1):
+        roles = {row["role"] for row in result["processes"]}
+        if not {"daemon", "GTK UI", "browser/root"}.issubset(roles):
+            failures.append(f"sample {i}: missing daemon, GTK UI or selected browser root")
+        if "audio worker" in roles:
+            failures.append(f"sample {i}: unexpected optional provider worker")
+        if not result["browser_subtree_included"] or not result["pss_complete"]:
+            failures.append(f"sample {i}: incomplete browser-inclusive PSS")
+    peaks = [r["pss_known_kib"]*1024 for r in reports]
+    if any(value > budget_bytes for value in peaks):
+        failures.append(f"observed PSS exceeded {budget_mb} MB")
+    return {
+        "scope": "identified process tree only; not playback or visual qualification",
+        "budget_mb_decimal": budget_mb,
+        "samples": len(reports),
+        "peak_pss_bytes": max(peaks, default=None),
+        "peak_native_pss_bytes": max((r["native_pss_known_kib"]*1024 for r in reports),default=None),
+        "peak_browser_pss_bytes": max((r["browser_pss_known_kib"]*1024 for r in reports),default=None),
+        "within_budget": bool(reports) and not failures,
+        "failures": failures,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--interval", type=float, default=0, help="Optional CPU sample seconds")
     parser.add_argument("--browser-pid", type=int, help="Explicitly selected browser owner PID from amctl browser status")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--qualify-samples", type=int, default=0,
+                        help="Read-only sustained PSS check; 2–120 snapshots, requires browser PID and interval>=1")
+    parser.add_argument("--budget-mb", type=int, default=200, help="Decimal MB budget for qualification (default 200)")
     args = parser.parse_args()
     if not 0 <= args.interval <= 60:
         parser.error("interval must be between 0 and 60 seconds")
+    if args.qualify_samples and (not 2 <= args.qualify_samples <= 120 or args.browser_pid is None or args.interval < 1):
+        parser.error("Qualification needs 2–120 samples, --browser-pid and --interval >= 1")
+    if args.budget_mb <= 0:
+        parser.error("Budget must be positive")
     uid = os.getuid()
     proc = Path("/proc")
     project = args.root.resolve()
     first = snapshot(proc, uid)
+    if args.qualify_samples:
+        reports=[]
+        previous=first
+        for index in range(args.qualify_samples):
+            current=first if index==0 else snapshot(proc,uid)
+            reports.append(report(with_pss(current,project,proc,args.browser_pid),project,
+                                  previous if index else None, browser_pid=args.browser_pid))
+            previous=current
+            if index+1<args.qualify_samples:
+                time.sleep(args.interval)
+        result=qualify_reports(reports,args.budget_mb)
+        if args.json:
+            print(json.dumps({"qualification":result,"samples":reports},indent=2))
+        else:
+            print(json.dumps(result,indent=2))
+        raise SystemExit(0 if result["within_budget"] else 1)
     if args.interval:
         t = time.monotonic()
         time.sleep(args.interval)
