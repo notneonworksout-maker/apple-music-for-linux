@@ -2,6 +2,8 @@ mod artwork;
 mod browser_controller;
 mod island;
 mod lyrics;
+mod lumen_visual;
+mod lumen_app;
 mod rpc_client;
 mod visualizer;
 
@@ -311,6 +313,16 @@ fn build_artwork_card(item: &MediaItem) -> GtkBox {
 }
 
 fn main() {
+    let args=std::env::args().collect::<Vec<_>>();
+    if let Some(path)=args.iter().find_map(|a|a.strip_prefix("--snapshot-lumen=")) {
+        // Render the exact native scene without launching GTK or a browser.
+        let profile=args.iter().any(|a|a=="--snapshot-profile");
+        let fixture=args.iter().any(|a|a=="--snapshot-fixture");
+        if let Err(error)=lumen_visual::snapshot(path,profile,fixture) {
+            eprintln!("Lumen native snapshot failed: {error}");std::process::exit(1);
+        }
+        return;
+    }
     let opts = CliOpts::parse();
 
     let resolved_app_id = opts.app_id.clone().unwrap_or_else(|| match opts.mode.as_str() {
@@ -325,6 +337,10 @@ fn main() {
 
     let opts_rc = Rc::new(opts);
     app.connect_activate(move |app| {
+        if opts_rc.mode == "lumen" {
+            if let Some(window)=app.active_window(){window.present();return;}
+            lumen_app::build(app);return;
+        }
         if opts_rc.mode == "browser" {
             if let Some(window) = app.active_window() {
                 window.present();

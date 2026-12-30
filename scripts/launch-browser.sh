@@ -36,4 +36,4 @@ if ! probe; then
         exit 1
     fi
 fi
-exec "$ui" "$@" --mode=browser
+exec "$ui" "$@" --mode=lumen

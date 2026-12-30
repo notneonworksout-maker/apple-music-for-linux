@@ -1,20 +1,11 @@
 [Desktop Entry]
-Name=Apple Music
+Name=Lumen Music
 GenericName=Music
-Comment=Lightweight Rust + GTK4 Apple Music client for Linux with Studio DSP
+Comment=Native Lumen Music controller for the official Apple Music web player
 Exec=apple-music-linux
 Icon=com.applemusic.Linux
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;Music;
-Keywords=Apple;Music;Audio;Player;Streaming;EQ;AutoEQ;
+Keywords=Lumen;Apple;Music;Audio;Player;
 StartupWMClass=com.applemusic.Linux
-Actions=MiniPlayer;Island;
-
-[Desktop Action MiniPlayer]
-Name=Open Mini-Player
-Exec=apple-music-ui --mode=mini
-
-[Desktop Action Island]
-Name=Open Dynamic Island
-Exec=apple-music-ui --mode=island

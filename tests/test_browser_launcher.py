@@ -41,12 +41,12 @@ printf 'ui %s\n' "$*" >> "$FIXTURE/invoked"
     def test_ready_daemon_reused(self):
         result, calls = self.run_launcher("browser")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, "ui --mode=browser\n")
+        self.assertEqual(calls, "ui --mode=lumen\n")
 
     def test_missing_daemon_started_and_ui_waits(self):
         result, calls = self.run_launcher("missing")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, "--backend=browser\nui --mode=browser\n")
+        self.assertEqual(calls, "--backend=browser\nui --mode=lumen\n")
 
     def test_other_daemon_mode_never_replaced(self):
         result, calls = self.run_launcher("provider")

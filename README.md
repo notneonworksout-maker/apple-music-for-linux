@@ -6,7 +6,7 @@ Native Rust + GTK4 / libadwaita desktop client under reliability recovery.
 
 The resource target is 120–200 MB total measured steady-state PSS, including daemon, GTK, browser/playback engine and all identified children. The target has not been met or measured end-to-end yet. An offline diagnostic of the Rust daemon alone is approximately 6 MiB PSS; this excludes GTK, browser and playback.
 
-The owner will direct visual design after functionality is qualified. A small stock GTK controller is provided only to validate real operations. The earlier UI and experimental authorized-provider integration are preserved, but their advanced features are not claimed in default browser mode.
+The Lumen integration candidate implements the owner’s v4 tactile instrument design in native GTK/Cairo. The compiled native renderer provides the optical deck, reference collection, archive, mixtapes, signal screen and local profile/connection settings. It shares the backend’s typed status and capability contract. The fictional cover/track collection is explicitly a visual demonstration, not Apple Music library data. The stock GTK controller is retained as an alternate mode. Browser-managed sign-in, account management and real playback are unchanged; the app never asks for Apple credentials. Native catalog/queue, lyrics and signal meters are not provided by this backend.
 
 ## Build the browser-control candidate (Fedora / Linux)
 
@@ -22,7 +22,7 @@ Launch `apple-music-linux` or run the daemon and controller manually:
 
 ```sh
 apple-music-daemon --backend=browser
-apple-music-ui --mode=browser
+apple-music-ui --mode=lumen # use --mode=browser for the stock controller
 ```
 
 The functional GTK controller opens the official site on explicit request, discovers supported browser media sessions, requires the user to confirm the active session, and controls only supported standard MPRIS operations. If the browser does not report an Apple Music media URL, the UI marks the selection as unverified. If a different page is reported or the D-Bus owner changes, commands fail closed. The browser continues to own playback when the controller is cleared.
@@ -38,6 +38,15 @@ amctl browser status
 amctl toggle
 amctl browser clear
 ```
+
+## Lumen snapshot and runtime qualification
+
+```sh
+apple-music-ui --snapshot-lumen=deck.png --snapshot-fixture
+apple-music-ui --snapshot-lumen=profile.png --snapshot-profile
+```
+
+These snapshots use the same Cairo renderer as the GTK drawing widget, without opening a display or connecting to Apple. They prove the compiled layout renders, not authenticated playback, live GTK interaction or the 200 MB total PSS target. The account panel only stores a local nickname and motion preference; actual Apple account management opens the official website. No paid Apple developer account is required.
 
 ## Verify and measure
 

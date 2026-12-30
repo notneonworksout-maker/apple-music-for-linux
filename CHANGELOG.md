@@ -2,6 +2,12 @@
 
 ## Unreleased — reliability recovery (December 30, 2026)
 
+### Isolated Lumen v4 GTK integration
+- Native Cairo CD deck, metallic controls, artwork archive, mixtapes, signal panel, local profile and official Apple Music sign-in launch.
+- Explicit media-session confirmation, capability-gated transport, bounded RPC worker and separate fictional visual reference.
+- Close-before-swap jewel case motion, reduced/economy motion modes and bounded local preference reads with atomic writes.
+- Compiled native renderer and inspected 1440×900 offscreen deck/profile PNGs; no actual live GTK/playback or total PSS qualification yet.
+
 ### Default no-developer backend
 - Rust daemon and minimal native GTK controller operate on an explicit, pinned browser MPRIS selection; no default Electron child or duplicate MPRIS service.
 - Exact source and capability checks for play, pause, next, previous, seek and volume; stale D-Bus owner, other-page source, missing track and malformed metadata fail closed.
