@@ -118,6 +118,10 @@ impl BrowserPlayer {
         if !confirmed { bail!("Explicitly confirm the chosen browser is playing Apple Music"); }
         if !browser_name(name) { bail!("Choose an exact browser MPRIS name from browser.list"); }
         let conn = Connection::session().await?;
+        Self::select_on_connection(conn,name).await
+    }
+
+    async fn select_on_connection(conn: Connection, name: &str) -> Result<Self> {
         let dbus = DBusProxy::new(&conn).await?;
         let owner = dbus.get_name_owner(BusName::try_from(name)?).await?.to_string();
         let this = Self { conn, name: name.to_string(), owner };
@@ -205,7 +209,8 @@ impl BrowserPlayer {
                 "next":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.next,
                 "previous":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.previous,
                 "seek":flags.control && !matches!(evidence,SourceEvidence::OtherPage) && flags.seek},
-            "track":track,"authorization":"browser_managed"}))
+            "track":if evidence==SourceEvidence::OtherPage { Value::Null } else { json!(track) },
+            "authorization":"browser_managed"}))
     }
 
     pub(crate) async fn command(&self, method: &str, params: Value) -> Result<Value> {
@@ -327,6 +332,17 @@ mod wire_tests {
         }
     }
 
+    #[derive(Clone)]
+    struct FixtureBus {
+        owner: Arc<Mutex<String>>,
+    }
+    #[dbus_interface(name = "org.freedesktop.DBus")]
+    impl FixtureBus {
+        fn get_name_owner(&self, _name: &str) -> String { self.owner.lock().unwrap().clone() }
+        #[dbus_interface(name = "GetConnectionUnixProcessID")]
+        fn get_connection_unix_process_id(&self, _name: &str) -> u32 { 42 }
+    }
+
     #[tokio::test]
     async fn actual_mpris_properties_and_actions_over_isolated_dbus_peer() {
         let f=Fixture{
@@ -337,8 +353,10 @@ mod wire_tests {
         };
         let (server_socket, client_socket)=UnixStream::pair().unwrap();
         let guid=Guid::generate();
+        let bus=FixtureBus{owner:Arc::new(Mutex::new(":1.42".into()))};
         let server=ConnectionBuilder::unix_stream(server_socket).server(&guid).p2p()
-            .serve_at(PATH,f.clone()).unwrap().build();
+            .serve_at(PATH,f.clone()).unwrap()
+            .serve_at("/org/freedesktop/DBus",bus.clone()).unwrap().build();
         let client=ConnectionBuilder::unix_stream(client_socket).p2p().build();
         let (server,client)=tokio::time::timeout(std::time::Duration::from_secs(5),
             async {tokio::try_join!(server,client)}).await.unwrap().unwrap();
@@ -373,6 +391,25 @@ mod wire_tests {
         assert_eq!(evidence,SourceEvidence::BrowserSelectionOnly);
         assert!(!flags.seek && id.is_none());
         assert!(plan_action("playback.seek",&json!({"position_secs":1}),&flags,id.as_ref(),len,false,evidence).is_err());
+        *f.source.lock().unwrap()="https://music.apple.com/in/album/fixture".into();
+        *f.track_id.lock().unwrap()="/org/mpris/MediaPlayer2/track/1".into();
+        let player=BrowserPlayer::select_on_connection(client.clone(),dest).await.unwrap();
+        let status=player.status().await.unwrap();
+        assert_eq!(status["browser_owner_pid"],42);
+        assert_eq!(status["source_confirmed"],true);
+        assert_eq!(status["track"]["title"],"Fixture Track");
+        player.command("playback.play",json!({})).await.unwrap();
+        let before=f.commands.lock().unwrap().len();
+        *f.source.lock().unwrap()="https://example.invalid/not-apple".into();
+        let status=player.status().await.unwrap();
+        assert_eq!(status["source_other"],true);
+        assert_eq!(status["track"],Value::Null);
+        assert!(player.command("playback.play",json!({})).await.is_err());
+        *f.source.lock().unwrap()="https://music.apple.com/in/album/fixture".into();
+        *bus.owner.lock().unwrap()=":1.43".into();
+        assert!(player.status().await.unwrap_err().to_string().contains("changed"));
+        assert!(player.command("playback.play",json!({})).await.is_err());
+        assert_eq!(f.commands.lock().unwrap().len(),before);
         drop(server);
     }
 }
