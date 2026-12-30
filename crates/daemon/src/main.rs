@@ -111,7 +111,11 @@ impl DaemonState {
             if !method.starts_with("playback.") {
                 return Err(anyhow!("This feature requires an authorized MusicKit developer integration. Use the official web player for login, catalog and library."));
             }
-            let browser = self.browser.lock().await;
+            // Never queue controls behind a slow media session: a client
+            // can time out or close while waiting, then execute a stale
+            // command when the old lock is finally released.
+            let browser = self.browser.try_lock()
+                .map_err(|_| anyhow!("Browser session busy; retry the control explicitly"))?;
             let selected = browser.player.as_ref().ok_or_else(|| anyhow!("Open the official web player, then explicitly select its browser media session"))?;
             return tokio::time::timeout(std::time::Duration::from_secs(4),
                 selected.command(method, params)).await.map_err(|_| anyhow!("Browser media control timed out"))?;
@@ -130,7 +134,13 @@ impl DaemonState {
     }
 
     async fn browser_status(&self) -> Value {
-        let browser = self.browser.lock().await;
+        // Status pollers must not form a backlog of four-second D-Bus
+        // operations. Busy is transient, not a backend disconnect or a
+        // reason to overwrite the last known track.
+        let Ok(browser) = self.browser.try_lock() else {
+            return json!({"backend":"official_browser","busy":true,
+                "error":"Browser session busy; retry status","authorization":"browser_managed"});
+        };
         self.browser_status_locked(&browser).await
     }
 
@@ -1579,6 +1589,35 @@ mod stream_tests {
         fresh.send(json!({"jsonrpc":"2.0","id":1,"method":"daemon.status"})).await;
         assert_eq!(fresh.response(1).await["result"]["backend_mode"],"official_browser");
         drop(fresh);
+        tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_browser_rpc_does_not_enqueue_a_late_control_or_reset_status() {
+        let state=DaemonState::from_parts(AppConfig::default(),ThemeManager::default(),None,BackendMode::Browser);
+        let mock=Arc::new(MockBrowser{actions:std::sync::Mutex::new(Vec::new())});
+        state.browser.lock().await.player=Some(mock.clone());
+        assert_eq!(state.browser_status().await["track"]["title"],"Synthetic fixture");
+        let busy_guard=state.browser.lock().await;
+        let (daemon,peer)=UnixStream::pair().unwrap();
+        let handler=tokio::spawn(handle_client_stream(daemon,state.clone()));
+        let mut peer=Peer::new(peer);
+        peer.send(json!({"jsonrpc":"2.0","id":1,"method":"playback.next"})).await;
+        let result=tokio::time::timeout(Duration::from_millis(200),peer.response(1)).await
+            .expect("A contended control must fail promptly instead of queueing behind browser I/O");
+        assert!(result["error"]["message"].as_str().unwrap().contains("busy"));
+        peer.send(json!({"jsonrpc":"2.0","id":2,"method":"browser.status"})).await;
+        let status=tokio::time::timeout(Duration::from_millis(200),peer.response(2)).await
+            .expect("A contended status must remain responsive");
+        assert_eq!(status["result"]["busy"],true);
+        assert_eq!(state.track.read().unwrap().title,"Synthetic fixture");
+        assert_eq!(state.backend.read().unwrap().label(),"ready");
+        drop(busy_guard);
+        assert!(mock.actions.lock().unwrap().is_empty());
+        peer.send(json!({"jsonrpc":"2.0","id":3,"method":"playback.next"})).await;
+        assert_eq!(peer.response(3).await["result"]["ok"],true);
+        assert_eq!(*mock.actions.lock().unwrap(),vec!["playback.next"]);
+        drop(peer);
         tokio::time::timeout(Duration::from_secs(2),handler).await.unwrap().unwrap();
     }
 
