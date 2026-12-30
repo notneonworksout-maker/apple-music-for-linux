@@ -6,6 +6,9 @@
 - Native Cairo CD deck, metallic controls, artwork archive, mixtapes, signal panel, local profile and official Apple Music sign-in launch.
 - Explicit media-session confirmation, capability-gated transport, bounded RPC worker and separate fictional visual reference.
 - Close-before-swap jewel case motion, reduced/economy motion modes and bounded local preference reads with atomic writes.
+- Cache one static deck surface and redraw only the moving case; measured 48 paired offscreen frames, median 50.38 → 18.28 ms, p95 66.85 → 29.39 ms (cloud debug renderer, not hardware FPS).
+- Single latest-job image-only artwork loader for confirmed Apple page: HTTPS approved image path, no redirects, bounded 2 MiB transfer and 2048px dimensions, 384px thumbnail, discards stale results; no real service image fetched during tests.
+- Browser choice is bound to its exact observed name rather than a reused row index; unverified source explicitly labeled.
 - Compiled native renderer and inspected 1440×900 offscreen deck/profile PNGs; no actual live GTK/playback or total PSS qualification yet.
 
 ### Default no-developer backend
@@ -21,7 +24,7 @@
 - Offline native daemon diagnostic, separate from actual browser/GTK/playback measurements.
 
 ### Validation
-- 51 controlled checks passed: 14 Node, 14 Python and 23 Rust (21 daemon, 2 core).
+- 72 controlled checks passed: 14 Node, 14 Python, 31 daemon Rust, 5 core Rust and 8 native UI Rust. A separate 48-pair render timing check was run explicitly.
 - One Node named Unix-listener integration test explicitly skipped in the restricted cloud; anonymous peer/socketpair tests passed instead.
 - Actual MPRIS wire decoder/dispatcher and owner-replacement exercised with an isolated synthetic D-Bus peer, not a live browser.
 - Native GTK, Rust daemon and CLI debug binaries compiled and linked using the isolated GTK development sysroot; static dependency check resolved all libraries.

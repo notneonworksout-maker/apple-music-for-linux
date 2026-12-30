@@ -4,6 +4,7 @@ mod island;
 mod lyrics;
 mod lumen_visual;
 mod lumen_app;
+mod lumen_artwork;
 mod rpc_client;
 mod visualizer;
 

@@ -21,7 +21,7 @@ pub enum Mode{Deck,Archive,Tapes,Signal,Profile}
 pub enum Motion{Full,Economy,Reduced}
 #[derive(Clone,Debug,PartialEq)]
 pub enum Action {
-    Mode(Mode), OpenCase, Motion, Album(usize), Login, Discover, SelectBrowser(usize), Confirm, Disconnect,
+    Mode(Mode), OpenCase, Motion, Album(usize), Login, Discover, SelectBrowser(String), Confirm, Disconnect,
     EditProfile, Previous, Next, Seek(f64), Volume(f64), Toggle,
 }
 #[derive(Clone,Copy,Debug)]
@@ -50,7 +50,7 @@ pub const ALBUMS:[Album;9]=[
 pub struct Model {
     pub mode:Mode,pub motion:Motion,pub selected:usize,pub open:f64,pub target_open:bool,pending_album:Option<usize>,
     pub rotation:f64,pub tilt:f64,pub tilt_target:f64,pub status:FrontendSnapshot,pub fixture:bool,
-    pub browsers:Vec<String>,pub browser_choice:Option<usize>,pub feedback:String,pub local_profile:String,
+    pub browsers:Vec<String>,pub browser_choice:Option<String>,pub feedback:String,pub local_profile:String,
 }
 impl Default for Model{
     fn default()->Self{Self{mode:Mode::Deck,motion:Motion::Full,selected:0,open:1.0,target_open:true,pending_album:None,
@@ -66,7 +66,7 @@ impl Model{
             "track":{"id":"/fixture/track/1","title":"New Light","artist":"North Window","album":"Blue Reverie","duration_secs":278.0,"position_secs":74.0,"status":"Playing","volume":0.72}
         }));
         m.rotation=0.65;m.feedback="Synthetic daemon fixture — not live Apple Music playback".into();
-        if profile{m.mode=Mode::Profile;m.browsers=vec!["org.mpris.MediaPlayer2.firefox.fixture".into()];m.browser_choice=Some(0);}
+        if profile{m.mode=Mode::Profile;m.browsers=vec!["org.mpris.MediaPlayer2.firefox.fixture".into()];m.browser_choice=m.browsers.first().cloned();}
         m
     }
     pub fn ready(&self)->bool{self.status.phase==SessionPhase::Ready&&self.status.can_control}
@@ -109,7 +109,7 @@ impl Model{
     }
 }
 
-pub struct Assets{covers:ImageSurface,cassette:ImageSurface}
+pub struct Assets{covers:ImageSurface,cassette:ImageSurface,live_art:std::cell::RefCell<Option<ImageSurface>>,art_revision:std::cell::Cell<u64>}
 fn surface_from_bytes(bytes:&[u8],max:Option<u32>)->anyhow::Result<ImageSurface>{
     let mut img=image::load_from_memory(bytes)?;
     if let Some(n)=max{img=img.thumbnail(n,n);}
@@ -126,7 +126,21 @@ impl Assets {
     pub fn load()->anyhow::Result<Self>{Ok(Self{
         covers:surface_from_bytes(include_bytes!("../../../assets/lumen-v4/covers.png"),None)?,
         cassette:surface_from_bytes(include_bytes!("../../../assets/lumen-v4/cassette.jpg"),Some(620))?,
+        live_art:std::cell::RefCell::new(None),art_revision:std::cell::Cell::new(0),
     })}
+    pub fn replace_live_art(&self,img:Option<image::RgbImage>){
+        let new=img.and_then(|img|{
+            let (w,h)=img.dimensions();
+            let mut out=ImageSurface::create(Format::Rgb24,w as i32,h as i32).ok()?;
+            let stride=out.stride()as usize;
+            {let mut d=out.data().ok()?;for y in 0..h as usize{for x in 0..w as usize{
+                let p=img.get_pixel(x as u32,y as u32);let i=y*stride+x*4;d[i]=p[2];d[i+1]=p[1];d[i+2]=p[0];d[i+3]=255;
+            }}}
+            out.mark_dirty();Some(out)
+        });
+        *self.live_art.borrow_mut()=new;
+        self.art_revision.set(self.art_revision.get().wrapping_add(1));
+    }
 }
 fn color(c:&Context,v:u32){c.set_source_rgb(((v>>16)&255)as f64/255.0,((v>>8)&255)as f64/255.0,(v&255)as f64/255.0);}
 fn rgb(v:u32)->(f64,f64,f64){(((v>>16)&255)as f64/255.0,((v>>8)&255)as f64/255.0,(v&255)as f64/255.0)}
@@ -185,6 +199,13 @@ fn art(c:&Context,a:&Assets,index:usize,r:Rect){
     let _=c.save();c.rectangle(r.x,r.y,r.w,r.h);c.clip();c.translate(r.x,r.y);c.scale(r.w/side,r.h/side);
     let _=c.set_source_surface(&a.covers,-((n%3)as f64)*side,-((n/3)as f64)*side);let _=c.paint();let _=c.restore();
 }
+fn live_art(c:&Context,a:&Assets,r:Rect)->bool{
+    let image=a.live_art.borrow();let Some(image)=image.as_ref()else{return false};
+    let w=image.width()as f64;let h=image.height()as f64;let scale=(r.w/w).min(r.h/h);
+    let _=c.save();c.rectangle(r.x,r.y,r.w,r.h);c.clip();
+    c.translate(r.x+(r.w-w*scale)/2.0,r.y+(r.h-h*scale)/2.0);c.scale(scale,scale);
+    let _=c.set_source_surface(image,0.0,0.0);let _=c.paint();let _=c.restore();true
+}
 fn cassette(c:&Context,a:&Assets,r:Rect){
     let w=a.cassette.width()as f64;let h=a.cassette.height()as f64;
     let scale=(r.w/w).min(r.h/h);
@@ -211,7 +232,7 @@ fn disc(c:&Context,a:&Assets,m:&Model,x:f64,y:f64,r:f64,real:bool){
         c.set_source_rgba(0.10,0.22,0.20,if i%2==0{0.13}else{0.06});c.set_line_width(0.6);let _=c.stroke();}
     c.arc(0.0,0.0,r*0.66,0.0,2.0*PI);let _=c.save();c.clip();
     if !real{art(c,a,m.selected,Rect::new(-r,-r,2.0*r,2.0*r));}
-    else{gradient(c,Rect::new(-r,-r,2.0*r,2.0*r),0x456A61,0x193A3B);let _=c.paint();}
+    else{gradient(c,Rect::new(-r,-r,2.0*r,2.0*r),0x456A61,0x193A3B);let _=c.paint();live_art(c,a,Rect::new(-r,-r,2.0*r,2.0*r));}
     let _=c.restore();
     for n in [0.9,0.94,0.98,0.79,0.24] {c.arc(0.0,0.0,r*n,0.0,2.0*PI);c.set_source_rgba(0.9,1.0,0.9,0.45);c.set_line_width(1.0);let _=c.stroke();}
     c.arc(0.0,0.0,r*0.18,0.0,2.0*PI);color(c,0xBECFC2);let _=c.fill();
@@ -240,10 +261,10 @@ fn draw_case(c:&Context,a:&Assets,m:&Model,region:Rect){
     let lid=Rect::new(0.0,0.0,size,size);
     gradfill(c,lid,0xC7D8CF,0x546D65,4.0);
     if !real{art(c,a,m.selected,Rect::new(10.0,10.0,size-20.0,size-20.0));}
-    else{lcd(c,Rect::new(10.0,10.0,size-20.0,size-20.0));}
+    else{lcd(c,Rect::new(10.0,10.0,size-20.0,size-20.0));live_art(c,a,Rect::new(10.0,10.0,size-20.0,size-20.0));}
     if cosine<0.0{c.set_source_rgba(0.06,0.14,0.13,0.38);c.rectangle(10.0,10.0,size-20.0,size-20.0);let _=c.fill();}
     stroke(c,lid,0x9BAD9E,4.0,4.0);fill(c,Rect::new(0.0,0.0,7.0,size),0x263D38,1.0);
-    if real{
+    if real&&a.live_art.borrow().is_none(){
         let name=m.status.track.as_ref().map(|t|t.album.as_str()).filter(|s|!s.is_empty()).unwrap_or("APPLE MUSIC");
         fit(c,20.0,size*0.6,name,18.0,PHOSPHOR,true,size-40.0);
         text(c,20.0,size*0.7,"LIVE SESSION",11.0,PHOSPHOR,true,true);
@@ -268,7 +289,7 @@ fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:b
     button(c,&mut hits,Rect::new(1115.0,36.0,122.0,33.0),"APPLE SIGN IN",Action::Login,true,false);
     button(c,&mut hits,Rect::new(1248.0,36.0,164.0,33.0),"PROFILE / SETTINGS",Action::Mode(Mode::Profile),true,m.mode==Mode::Profile);
     let active=m.ready();
-    let state_tag=if m.fixture{"SYNTHETIC BACKEND FIXTURE"}else if active{"LIVE SESSION METADATA"}else{"DEMO COLLECTION • NOT CONNECTED"};
+    let state_tag=if m.fixture{"SYNTHETIC BACKEND FIXTURE"}else if active&&m.status.source==SourceConfidence::ApplePageReported{"APPLE PAGE REPORTED"}else if active{"BROWSER SESSION • SOURCE UNVERIFIED"}else{"DEMO COLLECTION • NOT CONNECTED"};
     let status_color=if active&&!m.fixture{PHOSPHOR}else{0xE2AE65};
     if m.mode==Mode::Deck{
         let heading=Rect::new(30.0,99.0,825.0,88.0);lcd(c,heading);
@@ -349,7 +370,7 @@ fn render_base(c:&Context,a:&Assets,m:&Model,width:f64,height:f64,draw_dynamic:b
         if m.browsers.is_empty(){text(c,746.0,311.0,"No browser sessions listed. Open Apple Music and discover again.",13.0,0x93BA9E,false,false);}
         for (i,b) in m.browsers.iter().take(6).enumerate(){
             let row=Rect::new(745.0,280.0+i as f64*47.0,638.0,42.0);
-            button(c,&mut hits,row,&format!("{} {}",if m.browser_choice==Some(i){"●"}else{"○"},b),Action::SelectBrowser(i),true,m.browser_choice==Some(i));
+            button(c,&mut hits,row,&format!("{} {}",if m.browser_choice.as_ref()==Some(b){"●"}else{"○"},b),Action::SelectBrowser(b.clone()),true,m.browser_choice.as_ref()==Some(b));
         }
         button(c,&mut hits,Rect::new(745.0,594.0,638.0,47.0),"CONFIRM THIS BROWSER IS PLAYING APPLE MUSIC",Action::Confirm,m.browser_choice.is_some(),false);
         fit(c,746.0,677.0,&m.feedback,12.0,PHOSPHOR,false,625.0);
@@ -372,23 +393,23 @@ pub fn render(c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
 /// only overlay re-rendered at animation cadence; backend/state updates
 /// invalidate the base. A failed allocation uses the ordinary renderer.
 #[derive(Default)]
-pub struct SceneCache{entry:Option<(Model,ImageSurface,Vec<Hit>)>,pub rebuilds:u64}
+pub struct SceneCache{entry:Option<(Model,u64,ImageSurface,Vec<Hit>)>,pub rebuilds:u64}
 impl SceneCache{
     fn render(&mut self,c:&Context,a:&Assets,m:&Model,w:f64,h:f64)->Vec<Hit>{
         if m.mode!=Mode::Deck{
             self.entry=None;return render(c,a,m,w,h)
         }
         let mut key=m.clone();key.open=0.0;key.rotation=0.0;key.tilt=0.0;key.tilt_target=0.0;key.pending_album=None;
-        if self.entry.as_ref().map(|(old,_,_)|old!=&key).unwrap_or(true){
+        if self.entry.as_ref().map(|(old,revision,_,_)|old!=&key||*revision!=a.art_revision.get()).unwrap_or(true){
             self.entry=None;
             if let Ok(surface)=ImageSurface::create(Format::ARgb32,W as i32,H as i32){
                 if let Ok(context)=Context::new(&surface){
                     let hits=render_base(&context,a,m,W,H,false);
-                    if context.status().is_ok(){self.rebuilds+=1;self.entry=Some((key,surface,hits));}
+                    if context.status().is_ok(){self.rebuilds+=1;self.entry=Some((key,a.art_revision.get(),surface,hits));}
                 }
             }
         }
-        let Some((_,base,hits))=&self.entry else{return render(c,a,m,w,h)};
+        let Some((_,_,base,hits))=&self.entry else{return render(c,a,m,w,h)};
         color(c,0x13272B);let _=c.paint();let _=c.save();
         let scale=(w/W).min(h/H);c.translate((w-W*scale)/2.0,(h-H*scale)/2.0);c.scale(scale,scale);
         c.rectangle(0.0,0.0,W,H);c.clip();let _=c.set_source_surface(base,0.0,0.0);let _=c.paint();
@@ -425,7 +446,10 @@ fn transport(c:&Context,a:&Assets,m:&Model,hits:&mut Vec<Hit>){
     let r=Rect::new(30.0,795.0,1380.0,77.0);gradfill(c,r,0xD1DED0,0x92AD9D,6.0);stroke(c,r,0x6E8D7E,6.0,2.0);
     let t=m.status.track.as_ref();let ready=m.ready();
     if m.fixture{art(c,a,m.selected,Rect::new(44.0,806.0,54.0,54.0));}
-    else{lcd(c,Rect::new(44.0,806.0,54.0,54.0));center(c,Rect::new(44.0,806.0,54.0,54.0),"◉",24.0,PHOSPHOR,true);}
+    else{
+        let tile=Rect::new(44.0,806.0,54.0,54.0);lcd(c,tile);
+        if !ready||!live_art(c,a,tile){center(c,tile,"◉",24.0,PHOSPHOR,true);}
+    }
     let title=t.map(|v|v.title.as_str()).unwrap_or("No selected session");let artist=t.map(|v|v.artist.as_str()).unwrap_or("Apple Music web player");
     fit(c,110.0,824.0,title,15.0,INK,true,320.0);fit(c,110.0,842.0,artist,11.0,MUTED,false,320.0);
     text(c,110.0,858.0,if m.fixture{"FIXTURE"}else if ready{"NOW PLAYING"}else{"NOT CONNECTED"},9.0,0x55776A,true,true);
@@ -466,6 +490,29 @@ pub fn snapshot(path:&str,profile:bool,fixture:bool)->anyhow::Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    #[ignore = "Controlled offscreen render timing; run explicitly, not a hardware FPS test"]
+    fn lumen_render_cpu_comparison(){
+        use std::time::Instant;
+        let a=Assets::load().unwrap();let mut m=Model::preview(false);
+        let surface=ImageSurface::create(Format::ARgb32,W as i32,H as i32).unwrap();
+        let c=Context::new(&surface).unwrap();let mut cache=SceneCache::default();
+        for _ in 0..3{render(&c,&a,&m,W,H);render_cached(&mut cache,&c,&a,&m,W,H);}
+        let (mut direct,mut cached)=(Vec::new(),Vec::new());
+        // Alternating order, identical motion states, one surface; warm cache.
+        for i in 0..48{
+            m.advance(1.0/60.0);
+            for use_cache in if i%2==0{[false,true]}else{[true,false]}{
+                let start=Instant::now();
+                if use_cache{render_cached(&mut cache,&c,&a,&m,W,H);}else{render(&c,&a,&m,W,H);}
+                surface.flush();let elapsed=start.elapsed().as_secs_f64()*1000.0;
+                if use_cache{cached.push(elapsed)}else{direct.push(elapsed)}
+            }
+        }
+        direct.sort_by(f64::total_cmp);cached.sort_by(f64::total_cmp);
+        println!("48 paired frames each; direct median {:.3} ms p95 {:.3}; cached median {:.3} ms p95 {:.3}; cached base rebuilds {}",direct[24],direct[45],cached[24],cached[45],cache.rebuilds);
+        assert_eq!(cache.rebuilds,1);
+    }
     #[test]fn deck_cache_reuses_static_base_and_matches_direct_render(){
         let a=Assets::load().unwrap();let mut m=Model::preview(false);
         let mut cache=SceneCache::default();

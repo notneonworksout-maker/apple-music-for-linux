@@ -122,8 +122,14 @@ fn request_action(a:&Action,x:f64,_y:f64,model:&mut Model,tx:&SyncSender<Request
             }
         }
         Action::Discover=>queue(tx,Request::Discover,model),
-        Action::SelectBrowser(i)=>{model.browser_choice=Some(*i);model.feedback="Confirm this is the active Apple Music session before attaching.".into();}
-        Action::Confirm=>if let Some(name)=model.browser_choice.and_then(|i|model.browsers.get(i).cloned()){
+        Action::SelectBrowser(name)=>{
+            if model.browsers.contains(name){
+                model.browser_choice=Some(name.clone());model.feedback="Confirm this is the active Apple Music session before attaching.".into();
+            }else{
+                model.browser_choice=None;model.feedback="Browser list changed; choose the active session again.".into();
+            }
+        }
+        Action::Confirm=>if let Some(name)=model.browser_choice.clone().filter(|name|model.browsers.contains(name)){
             queue(tx,Request::Select(name),model);
         },
         Action::Disconnect=>queue(tx,Request::Clear,model),
@@ -178,7 +184,7 @@ pub(crate) fn build(app:&adw::Application){
     let hits:Rc<RefCell<Vec<Hit>>>=Rc::new(RefCell::new(Vec::new()));
     let running=Rc::new(Cell::new(false));
     {
-        let model=model.clone();let hits=hits.clone();
+        let model=model.clone();let hits=hits.clone();let assets=assets.clone();
         let cache=RefCell::new(lumen_visual::SceneCache::default());
         area.set_draw_func(move|_,cr,w,h|{*hits.borrow_mut()=lumen_visual::render_cached(&mut cache.borrow_mut(),cr,&assets,&model.borrow(),w as f64,h as f64);});
     }
@@ -236,7 +242,8 @@ pub(crate) fn build(app:&adw::Application){
     }
     area.add_controller(key);
     {
-        let weak=window.downgrade();let area=area.clone();let model=model.clone();let running=running.clone();
+        let weak=window.downgrade();let area=area.clone();let model=model.clone();let running=running.clone();let assets=assets.clone();
+        let mut artwork=crate::lumen_artwork::ArtworkLoader::default();
         glib::timeout_add_local(Duration::from_millis(250),move||{
             if weak.upgrade().map(|w|!w.is_visible()).unwrap_or(true){return glib::ControlFlow::Break}
             let mut changed=false;
@@ -247,9 +254,41 @@ pub(crate) fn build(app:&adw::Application){
                 Err(mpsc::TryRecvError::Empty)=>break,
                 Err(mpsc::TryRecvError::Disconnected)=>return glib::ControlFlow::Break,
             }}
+            if artwork.select(crate::lumen_artwork::target(&model.borrow().status)){
+                assets.replace_live_art(None);changed=true;
+            }
+            if let Some(img)=artwork.take(){assets.replace_live_art(Some(img));changed=true;}
             if changed{area.queue_draw();ensure_ticks(&area,model.clone(),running.clone());}
             glib::ControlFlow::Continue
         });
     }
     window.set_content(Some(&area));window.present();area.grab_focus();
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn stale_browser_hit_does_not_select_replacement(){
+        let mut m=Model::default();
+        let (tx,rx)=mpsc::sync_channel(8);
+        m.browsers=vec!["new".into()];
+        request_action(&Action::SelectBrowser("old".into()),0.0,0.0,&mut m,&tx);
+        request_action(&Action::Confirm,0.0,0.0,&mut m,&tx);
+        assert!(m.browser_choice.is_none()&&rx.try_recv().is_err());
+        request_action(&Action::SelectBrowser("new".into()),0.0,0.0,&mut m,&tx);
+        assert!(rx.try_recv().is_err()); // selection alone never dispatches
+        request_action(&Action::Confirm,0.0,0.0,&mut m,&tx);
+        assert!(matches!(rx.try_recv(),Ok(Request::Select(name)) if name=="new"));
+    }
+    #[test]fn transport_is_fail_closed_until_ready_and_capable(){
+        let mut m=Model::default();let (tx,rx)=mpsc::sync_channel(8);
+        for action in [Action::Toggle,Action::Previous,Action::Next,Action::Seek(0.0),Action::Volume(0.0)]{
+            request_action(&action,600.0,0.0,&mut m,&tx);
+        }
+        assert!(rx.try_recv().is_err());
+        m=Model::preview(false);m.status.capabilities.next=false;
+        request_action(&Action::Next,0.0,0.0,&mut m,&tx);assert!(rx.try_recv().is_err());
+        request_action(&Action::Toggle,0.0,0.0,&mut m,&tx);
+        assert!(matches!(rx.try_recv(),Ok(Request::Control("playback.toggle",_))));
+    }
 }
