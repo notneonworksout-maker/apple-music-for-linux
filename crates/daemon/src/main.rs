@@ -6,6 +6,7 @@ mod instance;
 mod backend;
 mod shutdown;
 mod browser_backend;
+mod diagnostic;
 
 use am_core::config::AppConfig;
 use am_core::dsp::{builtin_dsp_presets, DspConfig, EQ_FREQUENCIES};
@@ -1140,9 +1141,16 @@ fn find_worker_paths() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--diagnostic-no-session") {
+        let state = DaemonState::from_parts(AppConfig::default(), ThemeManager::default(), None, BackendMode::Browser);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        println!("{}", serde_json::to_string_pretty(&diagnostic::report())?);
+        drop(state);
+        return Ok(());
+    }
     let explicit = args.iter().find_map(|a| a.strip_prefix("--backend="));
     let legacy_worker = args.iter().any(|a| a == "--spawn-worker")
         || std::env::var("AMFL_SPAWN_WORKER").ok().as_deref() == Some("1");
