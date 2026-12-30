@@ -6,6 +6,7 @@ const http = require('http');
 const net = require('net');
 const readline = require('readline');
 const { RpcRouter } = require('./rpc-router');
+const { BackendSnapshot } = require('./backend-state');
 
 // Phase 1 strict headless audio-only configuration (~95-120 MB RAM, zero duplicate MPRIS2)
 app.disableHardwareAcceleration();
@@ -36,6 +37,8 @@ let socket = null;
 let reconnectTimer = null;
 let quitting = false;
 const rpcRouter = new RpcRouter();
+const backendSnapshot = new BackendSnapshot();
+let connectedSocket = null;
 let widevineVersion = 'unknown';
 
 function ensureConfigDir() {
@@ -146,6 +149,8 @@ function connectToDaemon() {
 
   connection.on('connect', () => {
     if (connection !== socket) return;
+    connectedSocket = connection;
+    backendSnapshot.replay((method, params) => sendSocketJson({ jsonrpc: '2.0', method, params }, connection));
     console.log('[amfl-worker] Connected to apple-music-daemon over Unix socket:', WORKER_SOCK);
   });
 
@@ -180,6 +185,7 @@ function connectToDaemon() {
   const scheduleReconnect = () => {
     if (!rpcRouter.retire(connection)) return;
     if (socket === connection) socket = null;
+    if (connectedSocket === connection) connectedSocket = null;
     rl.close();
     if (!connection.destroyed) connection.destroy();
     if (quitting || reconnectTimer) return;
@@ -194,6 +200,7 @@ function connectToDaemon() {
 }
 
 function createHeadlessWorkerWindow(workerUrl) {
+  backendSnapshot.reset();
   // Allow the standard encrypted media capability of this installed runtime
   // only for the worker. No origin, referer or response-header rewriting.
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
@@ -248,7 +255,14 @@ function createHeadlessWorkerWindow(workerUrl) {
   });
 
   workerWindow.webContents.on('will-navigate', (event, url) => {
-    if (new URL(url).origin !== new URL(workerUrl).origin) event.preventDefault();
+    try {
+      if (new URL(url).origin !== new URL(workerUrl).origin) event.preventDefault();
+    } catch (_) { event.preventDefault(); }
+  });
+  workerWindow.webContents.on('render-process-gone', () => {
+    const params = { state: 'failed', reason: 'Playback renderer disconnected' };
+    backendSnapshot.record('event.backend_state', params);
+    if (connectedSocket) sendSocketJson({ jsonrpc: '2.0', method: 'event.backend_state', params }, connectedSocket);
   });
   workerWindow.loadURL(workerUrl);
 }
@@ -292,7 +306,8 @@ ipcMain.on('amfl:rpc-response', (event, resp) => {
 
 ipcMain.on('amfl:rpc-notification', (event, { method, params }) => {
   if (!isWorkerSender(event)) return;
-  sendSocketJson({ jsonrpc: '2.0', method, params });
+  backendSnapshot.record(method, params);
+  if (connectedSocket) sendSocketJson({ jsonrpc: '2.0', method, params }, connectedSocket);
 });
 
 const gotLock = app.requestSingleInstanceLock();

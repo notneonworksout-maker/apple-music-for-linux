@@ -301,6 +301,7 @@
   }
 
   async function initMusicKit() {
+    emit('event.backend_state', { state: 'initializing' });
     // The main playback path must not depend on the optional DSP graph.
     const boot = await bridge.getBootstrapConfig();
     if (!window.MusicKit) {
@@ -548,7 +549,9 @@
 
   window.addEventListener('DOMContentLoaded', () => {
     initMusicKit().catch((err) => {
-      emit('event.error', { message: `MusicKit init failed: ${err.message || err}` });
+      const reason = `MusicKit init failed: ${err.message || err}`;
+      emit('event.backend_state', { state: 'failed', reason });
+      emit('event.error', { message: reason });
     });
   });
 })();
