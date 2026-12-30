@@ -5,6 +5,7 @@ const os = require('os');
 const http = require('http');
 const net = require('net');
 const readline = require('readline');
+const { RpcRouter } = require('./rpc-router');
 
 // Phase 1 strict headless audio-only configuration (~95-120 MB RAM, zero duplicate MPRIS2)
 app.disableHardwareAcceleration();
@@ -41,6 +42,8 @@ let authPopupWindow = null;
 let localServer = null;
 let socket = null;
 let reconnectTimer = null;
+let quitting = false;
+const rpcRouter = new RpcRouter();
 let widevineVersion = 'unknown';
 
 function ensureConfigDir() {
@@ -170,27 +173,30 @@ function startLocalWorkerServer() {
   });
 }
 
-function sendSocketJson(obj) {
-  if (socket && !socket.destroyed && socket.writable) {
-    socket.write(JSON.stringify(obj) + '\n');
-  }
+function sendSocketJson(obj, connection = socket) {
+  return rpcRouter.send(connection, obj);
 }
 
 function connectToDaemon() {
+  if (quitting) return;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   if (socket && !socket.destroyed) return;
 
-  socket = net.createConnection(WORKER_SOCK);
-  const rl = readline.createInterface({ input: socket });
+  const connection = net.createConnection(WORKER_SOCK);
+  socket = connection;
+  rpcRouter.begin(connection);
+  const rl = readline.createInterface({ input: connection });
 
-  socket.on('connect', () => {
+  connection.on('connect', () => {
+    if (connection !== socket) return;
     console.log('[amfl-worker] Connected to apple-music-daemon over Unix socket:', WORKER_SOCK);
   });
 
   rl.on('line', (line) => {
+    if (!rpcRouter.isCurrent(connection)) return;
     const trimmed = line.trim();
     if (!trimmed) return;
     let msg;
@@ -211,7 +217,7 @@ function connectToDaemon() {
       openTemporaryAppleLoginWindow()
         .then((res) => {
           if (msg.id !== undefined && msg.id !== null) {
-            sendSocketJson({ jsonrpc: '2.0', id: msg.id, result: res });
+            sendSocketJson({ jsonrpc: '2.0', id: msg.id, result: res }, connection);
           }
         })
         .catch((err) => {
@@ -220,33 +226,38 @@ function connectToDaemon() {
               jsonrpc: '2.0',
               id: msg.id,
               error: { code: -32000, message: err.message || String(err) },
-            });
+            }, connection);
           }
         });
       return;
     }
 
     if (workerWindow && !workerWindow.isDestroyed()) {
-      workerWindow.webContents.send('amfl:rpc-request', msg);
+      rpcRouter.forward(connection, msg, (forwarded) =>
+        workerWindow.webContents.send('amfl:rpc-request', forwarded));
     } else if (msg.id !== undefined && msg.id !== null) {
       sendSocketJson({
         jsonrpc: '2.0',
         id: msg.id,
         error: { code: -32002, message: 'Headless worker renderer not ready' },
-      });
+      }, connection);
     }
   });
 
   const scheduleReconnect = () => {
-    if (reconnectTimer) return;
+    if (!rpcRouter.retire(connection)) return;
+    if (socket === connection) socket = null;
+    rl.close();
+    if (!connection.destroyed) connection.destroy();
+    if (quitting || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connectToDaemon();
     }, 1000);
   };
 
-  socket.on('error', scheduleReconnect);
-  socket.on('close', scheduleReconnect);
+  connection.on('error', scheduleReconnect);
+  connection.on('close', scheduleReconnect);
 }
 
 function openTemporaryAppleLoginWindow() {
@@ -451,8 +462,9 @@ ipcMain.on('amfl:clear-auth', () => {
   clearAuth();
 });
 
-ipcMain.on('amfl:rpc-response', (_e, resp) => {
-  sendSocketJson(resp);
+ipcMain.on('amfl:rpc-response', (event, resp) => {
+  if (!workerWindow || workerWindow.isDestroyed() || event.sender !== workerWindow.webContents) return;
+  rpcRouter.complete(resp);
 });
 
 ipcMain.on('amfl:rpc-notification', (_e, { method, params }) => {
@@ -489,7 +501,13 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    quitting = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     if (localServer) localServer.close();
-    if (socket && !socket.destroyed) socket.destroy();
+    if (socket) {
+      rpcRouter.retire(socket);
+      if (!socket.destroyed) socket.destroy();
+    }
   });
 }
