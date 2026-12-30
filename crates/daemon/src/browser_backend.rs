@@ -141,7 +141,13 @@ impl BrowserPlayer {
     async fn snapshot(&self) -> Result<(LiveTrackState, ControlCapabilities, Option<OwnedObjectPath>, f64, SourceEvidence)> {
         // Read and send to the unique owner, not a potentially recycled name.
         self.validate_owner().await?;
-        let props = PropertiesProxy::builder(&self.conn).destination(self.owner.as_str())?
+        Self::read_snapshot(&self.conn, &self.owner).await
+    }
+
+    // Actual adapter path, split from bus ownership validation so it can also
+    // be wire-tested over an isolated D-Bus peer with no desktop media service.
+    async fn read_snapshot(conn: &Connection, destination: &str) -> Result<(LiveTrackState, ControlCapabilities, Option<OwnedObjectPath>, f64, SourceEvidence)> {
+        let props = PropertiesProxy::builder(conn).destination(destination)?
             .path(PATH)?.build().await?.get_all(InterfaceName::try_from(PLAYER)?).await?;
         let text = |key: &str| props.get(key).and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string();
         let flag = |key: &str| props.get(key).and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
@@ -207,13 +213,18 @@ impl BrowserPlayer {
         let command = plan_action(method, &params, &flags, id.as_ref(), duration,
                                   track.status == "Playing", evidence)?;
         self.validate_owner().await?;
-        let proxy = Proxy::new(&self.conn, self.owner.as_str(), PATH, PLAYER).await?;
+        Self::execute_action(&self.conn, &self.owner, command).await?;
+        Ok(json!({"ok":true,"backend":"official_browser","source_confirmed":evidence==SourceEvidence::ApplePage}))
+    }
+
+    async fn execute_action(conn: &Connection, destination: &str, command: Action) -> Result<()> {
+        let proxy = Proxy::new(conn, destination, PATH, PLAYER).await?;
         match command {
             Action::Method(name) => { let _: () = proxy.call(name, &()).await?; }
             Action::Volume(value) => proxy.set_property("Volume", value).await?,
             Action::Position(id, micros) => { let _: () = proxy.call("SetPosition", &(id, micros)).await?; }
         }
-        Ok(json!({"ok":true,"backend":"official_browser","source_confirmed":evidence==SourceEvidence::ApplePage}))
+        Ok(())
     }
 }
 
@@ -256,5 +267,112 @@ mod tests {
         let id=OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/track/1").unwrap();
         assert!(matches!(plan_action("playback.seek",&json!({"position_secs":3}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).unwrap(),Action::Position(_,3_000_000)));
         assert!(plan_action("playback.seek",&json!({"position_secs":61}),&flags,Some(&id),60.0,true,SourceEvidence::ApplePage).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use zbus::{dbus_interface, ConnectionBuilder, Guid, zvariant::{ObjectPath, Value as ZValue}};
+    use tokio::net::UnixStream;
+
+    #[derive(Clone)]
+    struct Fixture {
+        source: Arc<Mutex<String>>,
+        track_id: Arc<Mutex<String>>,
+        commands: Arc<Mutex<Vec<String>>>,
+        volume: Arc<Mutex<f64>>,
+    }
+
+    #[dbus_interface(name = "org.mpris.MediaPlayer2.Player")]
+    impl Fixture {
+        fn play(&self) { self.commands.lock().unwrap().push("Play".into()); }
+        fn pause(&self) { self.commands.lock().unwrap().push("Pause".into()); }
+        fn next(&self) { self.commands.lock().unwrap().push("Next".into()); }
+        fn set_position(&self, id: ObjectPath<'_>, position: i64) {
+            self.commands.lock().unwrap().push(format!("{id}:{position}"));
+        }
+        #[dbus_interface(property)]
+        fn playback_status(&self) -> String { "Paused".into() }
+        #[dbus_interface(property)]
+        fn can_control(&self) -> bool { true }
+        #[dbus_interface(property)]
+        fn can_play(&self) -> bool { true }
+        #[dbus_interface(property)]
+        fn can_pause(&self) -> bool { true }
+        #[dbus_interface(property)]
+        fn can_go_next(&self) -> bool { true }
+        #[dbus_interface(property)]
+        fn can_go_previous(&self) -> bool { false }
+        #[dbus_interface(property)]
+        fn can_seek(&self) -> bool { true }
+        #[dbus_interface(property)]
+        fn volume(&self) -> f64 { *self.volume.lock().unwrap() }
+        #[dbus_interface(property)]
+        fn set_volume(&mut self, value: f64) { *self.volume.lock().unwrap()=value; }
+        #[dbus_interface(property)]
+        fn position(&self) -> i64 { 2_500_000 }
+        #[dbus_interface(property)]
+        fn metadata(&self) -> HashMap<String, ZValue<'static>> {
+            let path = ObjectPath::try_from(self.track_id.lock().unwrap().clone()).unwrap();
+            HashMap::from([
+                ("mpris:trackid".into(), ZValue::from(path)),
+                ("mpris:length".into(), ZValue::from(60_000_000i64)),
+                ("xesam:title".into(), ZValue::from("Fixture Track")),
+                ("xesam:artist".into(), ZValue::from(vec!["Fixture Artist","Second Artist"])),
+                ("xesam:album".into(), ZValue::from("Fixture Album")),
+                ("xesam:url".into(), ZValue::from(self.source.lock().unwrap().clone())),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_mpris_properties_and_actions_over_isolated_dbus_peer() {
+        let f=Fixture{
+            source:Arc::new(Mutex::new("https://music.apple.com/in/album/fixture".into())),
+            track_id:Arc::new(Mutex::new("/org/mpris/MediaPlayer2/track/1".into())),
+            commands:Arc::new(Mutex::new(Vec::new())),
+            volume:Arc::new(Mutex::new(0.7)),
+        };
+        let (server_socket, client_socket)=UnixStream::pair().unwrap();
+        let guid=Guid::generate();
+        let server=ConnectionBuilder::unix_stream(server_socket).server(&guid).p2p()
+            .serve_at(PATH,f.clone()).unwrap().build();
+        let client=ConnectionBuilder::unix_stream(client_socket).p2p().build();
+        let (server,client)=tokio::time::timeout(std::time::Duration::from_secs(5),
+            async {tokio::try_join!(server,client)}).await.unwrap().unwrap();
+        let dest="org.mpris.MediaPlayer2.firefox.fixture";
+        let (track,flags,id,len,evidence)=BrowserPlayer::read_snapshot(&client,dest).await.unwrap();
+        assert_eq!(track.title,"Fixture Track");
+        assert_eq!(track.artist,"Fixture Artist, Second Artist");
+        assert_eq!(track.album,"Fixture Album");
+        assert_eq!(track.position_secs,2.5);
+        assert_eq!(len,60.0);
+        assert_eq!(evidence,SourceEvidence::ApplePage);
+        assert!(flags.play && flags.pause && flags.next && flags.seek && !flags.previous);
+        for (method,params) in [
+            ("playback.play",json!({})),
+            ("playback.pause",json!({})),
+            ("playback.next",json!({})),
+            ("playback.seek",json!({"position_secs":12.5})),
+            ("playback.set_volume",json!({"volume":0.25})),
+        ] {
+            let action=plan_action(method,&params,&flags,id.as_ref(),len,false,evidence).unwrap();
+            BrowserPlayer::execute_action(&client,dest,action).await.unwrap();
+        }
+        assert_eq!(*f.commands.lock().unwrap(),vec!["Play","Pause","Next","/org/mpris/MediaPlayer2/track/1:12500000"]);
+        assert_eq!(*f.volume.lock().unwrap(),0.25);
+        *f.source.lock().unwrap()="https://example.invalid/fixture".into();
+        let (_,flags,id,len,evidence)=BrowserPlayer::read_snapshot(&client,dest).await.unwrap();
+        assert_eq!(evidence,SourceEvidence::OtherPage);
+        assert!(plan_action("playback.play",&json!({}),&flags,id.as_ref(),len,false,evidence).is_err());
+        *f.source.lock().unwrap()="".into();
+        *f.track_id.lock().unwrap()="/org/mpris/MediaPlayer2/TrackList/NoTrack".into();
+        let (_,flags,id,len,evidence)=BrowserPlayer::read_snapshot(&client,dest).await.unwrap();
+        assert_eq!(evidence,SourceEvidence::BrowserSelectionOnly);
+        assert!(!flags.seek && id.is_none());
+        assert!(plan_action("playback.seek",&json!({"position_secs":1}),&flags,id.as_ref(),len,false,evidence).is_err());
+        drop(server);
     }
 }
